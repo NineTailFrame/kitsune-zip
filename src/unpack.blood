@@ -266,7 +266,7 @@ fn read_central(fd: std.os.Fd, size: u64, lenient: bool, expect: str) -> (Vec<En
             if !lenient { fail Bad { why: "encrypted or patched entry: ${shortened(name)}" } }
             if why == "" { why = "encrypted or patched" }
         }
-        if method != 0 && method != 8 {
+        if method != 0 && method != 8 && method != 9 {
             if !lenient { fail Bad { why: "unsupported compression method $method: ${shortened(name)}" } }
             if why == "" { why = "unsupported compression method $method" }
         }
@@ -460,6 +460,32 @@ fn decode(src: std.os.Fd, out: u64, e: Entry, write: bool, m: Meter) needs { std
             total += d.len()
             write_to(out, d.view_of(), write, m)?
         }
+    } else if e.method == 9 {
+        let d = inflate64(std.num.min(e.usize_, CHUNK))
+        let at: u64 = 0
+        let ended = false
+        while !ended {
+            let next = step(mut d) catch {
+                Damage.Corrupt => bad("damaged: ${shortened(e.name)}")?,
+                Damage.CutShort => bad("compressed data ends too early: ${shortened(e.name)}")?,
+            }
+            if next is .NeedInput {
+                // a stream can go on for long without giving anything
+                if m.stopped() { fail Bad { why: "stopped" } }
+                let z = read_exact(src, e.data + at, std.num.min(STEP, e.csize - at))?
+                at += z.len()
+                feed(mut d, z.view_of(), at == e.csize)
+                continue
+            }
+            ended = next is .Finished
+            let plain: [u8] = output(d)
+            total += plain.len()
+            if total > e.usize_ { fail Bad { why: "more data than stated: ${shortened(e.name)}" } }
+            crc = std.hash.crc32_from(crc, plain)
+            write_to(out, plain, write, m)?
+            taken(mut d)
+        }
+        if at != e.csize || unused(d) != 0 { fail Bad { why: "compressed size is wrong: ${shortened(e.name)}" } }
     } else if e.usize_ <= SMALL && e.csize <= SMALL + SMALL / 8 {
         let z = read_exact(src, e.data, e.csize)?
         let plain: Vec<u8> = Vec.with_capacity<u8>(e.usize_)

@@ -1,0 +1,189 @@
+namespace packer
+
+/// Writes bits the way Deflate wants them. Codes go in with `code`, most significant bit first.
+struct BitPen { out: Vec<u8>, bits: u64, count: u64 }
+
+fn bit_pen() -> BitPen { BitPen { out: [], bits: 0u64, count: 0u64 } }
+
+fn put_bits(mut p: BitPen, v: u64, n: u64) {
+    p.bits = p.bits | (v << p.count)
+    p.count += n
+    while p.count >= 8 {
+        p.out.push((p.bits & 255).to_u8())
+        p.bits = p.bits >> 8
+        p.count -= 8
+    }
+}
+
+fn put_code(mut p: BitPen, v: u64, n: u64) {
+    for i in 0..n { put_bits(mut p, (v >> (n - 1 - i)) & 1, 1u64) }
+}
+
+/// A literal or length symbol of the fixed code.
+fn fixed_code(mut p: BitPen, sym: u64) {
+    if sym < 144 { put_code(mut p, 48 + sym, 8u64) } else if sym < 256 { put_code(mut p, 400 + sym - 144, 9u64) } else if sym < 280 { put_code(mut p, sym - 256, 7u64) } else { put_code(mut p, 192 + sym - 280, 8u64) }
+}
+
+fn finish_bits(mut p: BitPen) -> Vec<u8> {
+    if p.count > 0 { put_bits(mut p, 0u64, 8 - p.count) }
+    p.out.clone()
+}
+
+/// Everything the decoder gives, fed `piece` bytes at a time; or "" and why not.
+fn plain_of(z: Vec<u8>, piece: u64, room: u64) -> (Vec<u8>, str) {
+    let d = inflate64(room)
+    let all: Vec<u8> = []
+    let at: u64 = 0
+    while true {
+        let next = step(mut d) catch {
+            Damage.Corrupt => return ([], "corrupt"),
+            Damage.CutShort => return ([], "cut short"),
+        }
+        if next is .NeedInput {
+            let n = std.num.min(piece, z.len() - at)
+            feed(mut d, z.view_of()[at..at + n], at + n == z.len())
+            at += n
+            continue
+        }
+        all.push_bytes(output(d))
+        taken(mut d)
+        if next is .Finished { return (all, if unused(d) == 0 && at == z.len() { "" } else { "bytes left" }) }
+    }
+    ([], "")
+}
+
+fn refusal(z: Vec<u8>) -> str {
+    let (_all, text) = plain_of(z, 1000u64, 1000u64)
+    text
+}
+
+/// A stored block of `n` bytes that differ from their neighbours.
+fn stored_block(mut p: BitPen, n: u64, last: bool) {
+    put_bits(mut p, if last { 1u64 } else { 0u64 }, 3u64)
+    if p.count > 0 { put_bits(mut p, 0u64, 8 - p.count) }
+    put_bits(mut p, n, 16u64)
+    put_bits(mut p, n ^ 0xFFFF, 16u64)
+    for i in 0..n { p.out.push(((i * 7 + i / 251) & 255).to_u8()) }
+}
+
+fn pattern_byte(i: u64) -> u8 { ((i * 7 + i / 251) & 255).to_u8() }
+
+test "method 9: length code 285 means 3 to 65538" {
+    for extra in [0u64, 1u64, 255u64, 65535u64] {
+        let p = bit_pen()
+        put_bits(mut p, 3u64, 3u64)
+        fixed_code(mut p, 120u64)
+        fixed_code(mut p, 285u64)
+        put_bits(mut p, extra, 16u64)
+        put_code(mut p, 0u64, 5u64)
+        fixed_code(mut p, 256u64)
+        let z = finish_bits(mut p)
+        for piece in [1u64, 5u64, 1000u64] {
+            let (all, text) = plain_of(z, piece, 100u64)
+            assert text == "" && all.len() == extra + 4
+            for i in 0..all.len() { assert all[i] == 120u8 }
+        }
+    }
+}
+
+test "method 9: distance codes 30 and 31, stored and fixed blocks" {
+    // 65535 + 1 stored bytes, then copies from far back: (code, extra bits, distance)
+    for (sym, extra, back) in [(29u64, 8191u64, 32768u64), (30u64, 0u64, 32769u64), (30u64, 16383u64, 49152u64), (31u64, 0u64, 49153u64), (31u64, 16383u64, 65536u64)] {
+        let p = bit_pen()
+        stored_block(mut p, 65535u64, false)
+        stored_block(mut p, 1u64, false)
+        put_bits(mut p, 3u64, 3u64)
+        fixed_code(mut p, 264u64)
+        put_code(mut p, sym, 5u64)
+        put_bits(mut p, extra, if sym == 29 { 13u64 } else { 14u64 })
+        fixed_code(mut p, 256u64)
+        let z = finish_bits(mut p)
+        for (piece, room) in [(1000u64, 1u64), (70000u64, 1_000_000u64), (7u64, 30000u64)] {
+            let (all, text) = plain_of(z, piece, room)
+            assert text == "" && all.len() == 65546
+            for i in 0..65535u64 { assert all[i] == pattern_byte(i) }
+            for i in 0..10u64 { assert all[65536 + i] == all[65536 + i - back] }
+        }
+    }
+}
+
+test "method 9: a distance beyond the output is refused" {
+    // 65535 bytes of output: 65535 back is right, 65536 is not
+    for (extra, good) in [(16382u64, true), (16383u64, false)] {
+        let p = bit_pen()
+        stored_block(mut p, 65535u64, false)
+        put_bits(mut p, 3u64, 3u64)
+        fixed_code(mut p, 257u64)
+        put_code(mut p, 31u64, 5u64)
+        put_bits(mut p, extra, 14u64)
+        fixed_code(mut p, 256u64)
+        assert refusal(finish_bits(mut p)) == if good { "" } else { "corrupt" }
+    }
+    let p = bit_pen()
+    put_bits(mut p, 3u64, 3u64)
+    fixed_code(mut p, 257u64)
+    put_code(mut p, 0u64, 5u64)
+    fixed_code(mut p, 256u64)
+    assert refusal(finish_bits(mut p)) == "corrupt"
+}
+
+/// A block with its own tables: the length code gets these lengths (in the order of the format), then these
+/// numbers of literal and distance lengths, then the symbols of the length code.
+fn own_tables(small: [u8], n_lit: u64, n_dist: u64, symbols: [(u64, u64, u64, u64)]) -> BitPen {
+    let p = bit_pen()
+    put_bits(mut p, 5u64, 3u64)
+    put_bits(mut p, n_lit - 257, 5u64)
+    put_bits(mut p, n_dist - 1, 5u64)
+    put_bits(mut p, small.len() - 4, 4u64)
+    for i in 0..small.len() { put_bits(mut p, small[i].to_u64(), 3u64) }
+    for (v, n, extra, bits) in symbols {
+        put_code(mut p, v, n)
+        if bits > 0 { put_bits(mut p, extra, bits) }
+    }
+    p
+}
+
+test "method 9: tables with too many, too few or no codes" {
+    // the length code has two symbols of one bit: 1 (written 0) and 18, a run of zeros (written 1)
+    let small: [u8; 18] = [0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    // literals: 97 zeros, 'a' = 1, 158 zeros, end = 1; one distance code of length 1
+    let p = own_tables(small, 257u64, 1u64, [(1u64, 1u64, 86u64, 7u64), (0u64, 1u64, 0u64, 0u64), (1u64, 1u64, 127u64, 7u64), (1u64, 1u64, 9u64, 7u64), (0u64, 1u64, 0u64, 0u64), (0u64, 1u64, 0u64, 0u64)])
+    put_code(mut p, 0u64, 1u64)
+    put_code(mut p, 0u64, 1u64)
+    put_code(mut p, 1u64, 1u64)
+    let (all, text) = plain_of(finish_bits(mut p), 3u64, 10u64)
+    assert text == "" && std.text.from_utf8_lossy(all.view_of()) == "aa"
+    // three codes of one bit
+    let q = own_tables(small, 257u64, 1u64, [(1u64, 1u64, 85u64, 7u64), (0u64, 1u64, 0u64, 0u64), (0u64, 1u64, 0u64, 0u64), (1u64, 1u64, 127u64, 7u64), (1u64, 1u64, 9u64, 7u64), (0u64, 1u64, 0u64, 0u64), (0u64, 1u64, 0u64, 0u64)])
+    assert refusal(finish_bits(mut q)) == "corrupt"
+    // no end mark
+    let r = own_tables(small, 257u64, 1u64, [(0u64, 1u64, 0u64, 0u64), (0u64, 1u64, 0u64, 0u64), (1u64, 1u64, 127u64, 7u64), (1u64, 1u64, 106u64, 7u64), (0u64, 1u64, 0u64, 0u64)])
+    assert refusal(finish_bits(mut r)) == "corrupt"
+    // a repeat that runs past the end
+    let s = own_tables(small, 257u64, 1u64, [(1u64, 1u64, 127u64, 7u64), (1u64, 1u64, 127u64, 7u64)])
+    assert refusal(finish_bits(mut s)) == "corrupt"
+    // a length code with only one code
+    let one: [u8; 4] = [0u8, 0u8, 1u8, 0u8]
+    let t = own_tables(one, 257u64, 1u64, [(0u64, 1u64, 127u64, 7u64)])
+    assert refusal(finish_bits(mut t)) == "corrupt"
+}
+
+test "method 9: every cut is noticed, and so are bytes too many" {
+    let p = bit_pen()
+    put_bits(mut p, 2u64, 3u64)
+    for c in b"method nine" { fixed_code(mut p, c.to_u64()) }
+    fixed_code(mut p, 256u64)
+    stored_block(mut p, 40u64, true)
+    let z = finish_bits(mut p)
+    assert refusal(z) == ""
+    for n in 0..z.len() {
+        let cut = z.clone()
+        cut.truncate(n)
+        assert refusal(cut) == "cut short"
+    }
+    let more = z.clone()
+    more.push(0u8)
+    assert refusal(more) == "bytes left"
+    // block kind 3; a stored length that does not fit its check
+    assert refusal([7u8, 0u8]) == "corrupt" && refusal([1u8, 1u8, 0u8, 0u8, 0u8, 9u8]) == "corrupt"
+}

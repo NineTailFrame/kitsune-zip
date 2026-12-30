@@ -1,4 +1,4 @@
-Kitsune Zip 0.9.1 - a small zip program for Windows
+Kitsune Zip 0.9.2 - a small zip program for Windows
 ==============================================
 
 What it does: packs files and folders into ordinary .zip files, unpacks them, checks them for damage and lists them.
@@ -108,7 +108,8 @@ HONEST LIMITS - read these
     refuses the whole zip.
   * One name can have 255 characters in Windows. If a zip or folder would get a longer one, the name is cut, and
     for a new zip a note says so.
-  * Only the ordinary zip methods (Stored, Deflate). No split archives, no self-extracting zips.
+  * Reads the zip methods Stored, Deflate and Deflate64 (Windows uses the last one for very big files);
+    writes Stored and Deflate. No split archives, no self-extracting zips.
   * Unpacked files are not individually forced to disk: after a power cut just after unpacking, unpack again.
   * The zip is a little larger than 7-Zip's (under 2 percent); 7-Zip's own .7z format is clearly smaller.
   * Very many tiny files take more processor work than in 7-Zip (not more time).

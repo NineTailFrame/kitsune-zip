@@ -1,0 +1,484 @@
+/// Deflate64 (zip method 9), for reading only: Windows' own zip folders use it for very big files.
+/// It is Deflate with a history of 64 KB instead of 32: distance codes 30 and 31 (from 32769 and
+/// 49153, 14 extra bits each) and length code 285 = 3 + 16 extra bits. Memory is fixed: about 1.5 MB.
+///
+/// The caller hands over input with `feed`, calls `step`, and takes finished bytes with `output` and
+/// `taken`. Nothing here trusts the data: every distance is checked against what was really put out,
+/// and the end of the input is found by position, not by its contents.
+namespace packer
+
+const HISTORY: u64 = 65_536
+/// the longest single copy
+const LONGEST: u64 = 65_538
+/// copies are done in blocks and may write a little past their end
+const SPILL: u64 = 128
+const ROOT_LIT: u64 = 11
+const LIT_ROOM: u64 = 8192
+const ROOT_DIST: u64 = 10
+const DIST_ROOM: u64 = 4096
+/// a block header with its tables is at most 17 + 19 * 3 + 318 * 14 bits, under 570 bytes
+const HEADER_ROOM: u64 = 640
+/// zeros behind the last input byte, so that one loop can read the whole input
+const PADDING: u64 = 1024
+/// input one turn of the main loop may look at
+const TURN: u64 = 24
+
+/// Table entries: value << 16 | kind | extra bits << 4 | code length.
+const IS_LITERAL: u32 = 0x8000u32
+const IS_END: u32 = 0x4000u32
+const IS_BAD: u32 = 0x2000u32
+const IS_SUB: u32 = 0x1000u32
+const NOT_PLAIN: u32 = 0x7000u32
+
+const LENGTH_BASE: [u16; 29] = [3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 15u16, 17u16, 19u16, 23u16, 27u16, 31u16, 35u16, 43u16, 51u16, 59u16, 67u16, 83u16, 99u16, 115u16, 131u16, 163u16, 195u16, 227u16, 3u16]
+const LENGTH_EXTRA: [u8; 29] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8, 3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8, 16u8]
+const ORDER: [u8; 19] = [16u8, 17u8, 18u8, 0u8, 8u8, 7u8, 9u8, 6u8, 10u8, 5u8, 11u8, 4u8, 12u8, 3u8, 13u8, 2u8, 14u8, 1u8, 15u8]
+
+pub enum Stage { Header, Stored, Codes, Finished }
+pub enum Step64 { NeedInput, OutputReady, Finished }
+pub enum Alphabet64 { Lengths, Literals, Distances }
+pub enum Damage { Corrupt, CutShort }
+
+pub struct Inflate64 {
+    out: std.bytes.Bytes
+    /// output from `from` to `pos` was not taken yet; what is before `from` is history
+    from: u64
+    pos: u64
+    limit: u64
+    input: std.bytes.Bytes
+    at: u64
+    /// how much of `input` is real
+    real: u64
+    last_input: bool
+    bits: u64
+    count: u64
+    stage: Stage
+    last_block: bool
+    stored: u64
+    lit: Vec<u32>
+    dist: Vec<u32>
+    /// the tables are those of the fixed code: no need to make them again
+    fixed: bool
+}
+
+fn table_room(n: u64) -> Vec<u32> {
+    let t: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n { t.push(IS_BAD) }
+    t
+}
+
+/// `piece`: about how many bytes one `output` holds.
+pub fn inflate64(piece: u64) -> Inflate64 {
+    let limit = HISTORY + std.num.max(piece, 1u64)
+    Inflate64 {
+        out: std.bytes.Bytes.zeroed(limit + LONGEST + SPILL), from: 0u64, pos: 0u64, limit: limit,
+        input: std.bytes.Bytes.with_capacity(0u64), at: 0u64, real: 0u64, last_input: false,
+        bits: 0u64, count: 0u64, stage: .Header, last_block: false, stored: 0u64,
+        lit: table_room(LIT_ROOM), dist: table_room(DIST_ROOM), fixed: false,
+    }
+}
+
+/// More input; `last` when nothing comes after it.
+pub fn feed(mut d: Inflate64, data: [u8], last: bool) {
+    if d.last_input { return }
+    d.input.consume(d.at)
+    d.at = 0u64
+    d.input.push_bytes(data)
+    d.real = d.input.len()
+    if last {
+        d.last_input = true
+        d.input.resize(d.real + PADDING, 0u8)
+    }
+}
+
+/// The finished bytes that were not taken yet.
+pub fn output(d: Inflate64) -> [u8] {
+    d.out.view_range(d.from, d.pos)
+}
+
+/// The caller is done with `output`; the last 64 KB stay as history.
+pub fn taken(mut d: Inflate64) {
+    if d.pos > HISTORY {
+        d.out.copy_within(0u64, d.pos - HISTORY, HISTORY)
+        d.pos = HISTORY
+    }
+    d.from = d.pos
+}
+
+/// Input bytes behind the end of the stream (after `.Finished`).
+pub fn unused(d: Inflate64) -> u64 {
+    if d.real > d.at { d.real - d.at } else { 0u64 }
+}
+
+/// Works until it needs input, has output, or is finished.
+pub fn step(mut d: Inflate64) -> Step64 fails { Damage } {
+    while true {
+        if d.stage is .Finished { return .Finished }
+        if d.pos > d.limit { return .OutputReady }
+        if d.stage is .Header {
+            if !d.last_input && d.input.len() - d.at < HEADER_ROOM { return .NeedInput }
+            read_header(mut d)?
+        } else if d.stage is .Stored {
+            if d.stored == 0 {
+                end_block(mut d)
+                continue
+            }
+            let have = if d.real > d.at { d.real - d.at } else { 0u64 }
+            if have == 0 {
+                if d.last_input { fail Damage.CutShort }
+                return .NeedInput
+            }
+            let n = std.num.min(std.num.min(d.stored, have), d.limit + 1 - d.pos)
+            d.out.copy_from_slice(d.pos, d.input.view_of(), d.at, n)
+            d.pos += n
+            d.at += n
+            d.stored -= n
+        } else {
+            let r = Run { at: d.at, bits: d.bits, count: d.count, pos: d.pos }
+            let room = d.out.len()
+            let how = run_codes(d.input.view_of(), d.lit.view_of(), d.dist.view_of(), mut d.out.slice_mut(0u64, room), d.limit, mut r)
+            d.at = r.at
+            d.bits = r.bits
+            d.count = r.count
+            d.pos = r.pos
+            if how == RAN_BAD { fail Damage.Corrupt }
+            if d.last_input && d.at > d.real { fail Damage.CutShort }
+            if how == RAN_END {
+                end_block(mut d)
+            } else if d.pos <= d.limit {
+                // it stops this near the end of the input only for want of more
+                if d.last_input { fail Damage.CutShort }
+                return .NeedInput
+            }
+        }
+    }
+    .Finished
+}
+
+fn end_block(mut d: Inflate64) {
+    if d.last_block {
+        // the unused bits of the last byte do not count
+        d.bits = 0u64
+        d.count = 0u64
+        d.stage = .Finished
+    } else {
+        d.stage = .Header
+    }
+}
+
+/// `n` bits, 1 to 16. The caller made sure that there is input (real or padding).
+fn get_bits(mut d: Inflate64, n: u64) -> u64 {
+    while d.count < n {
+        d.bits = d.bits | (d.input.view_of()[d.at].to_u64() << d.count)
+        d.at += 1
+        d.count += 8
+    }
+    let v = d.bits & ((1u64 << n) - 1)
+    d.bits = d.bits >> n
+    d.count -= n
+    v
+}
+
+fn read_header(mut d: Inflate64) fails { Damage } {
+    d.last_block = get_bits(mut d, 1) == 1
+    let kind = get_bits(mut d, 2)
+    if kind == 0 {
+        // whole bytes from here on; fewer than 8 bits are ever kept
+        d.bits = 0u64
+        d.count = 0u64
+        let n = get_bits(mut d, 16)
+        let check = get_bits(mut d, 16)
+        if d.at > d.real { fail Damage.CutShort }
+        if (n ^ check) != 0xFFFF { fail Damage.Corrupt }
+        d.stored = n
+        d.stage = .Stored
+        return
+    }
+    if kind == 3 { fail Damage.Corrupt }
+    let lengths: [u8; 320] = [0u8; 320]
+    let n_lit: u64 = 288
+    let n_dist: u64 = 32
+    if kind == 1 {
+        if d.fixed {
+            if d.at > d.real { fail Damage.CutShort }
+            d.stage = .Codes
+            return
+        }
+        for i in 0..288u64 { lengths[i] = if i < 144 { 8u8 } else if i < 256 { 9u8 } else if i < 280 { 7u8 } else { 8u8 } }
+        for i in 288..320u64 { lengths[i] = 5u8 }
+    } else {
+        n_lit = get_bits(mut d, 5) + 257
+        n_dist = get_bits(mut d, 5) + 1
+        let n_order = get_bits(mut d, 4) + 4
+        if n_lit > 286 { fail Damage.Corrupt }
+        let small: [u8; 19] = [0u8; 19]
+        for i in 0..n_order { small[ORDER[i].to_u64()] = get_bits(mut d, 3).to_u8() }
+        let codes: [u32; 128] = [IS_BAD; 128]
+        fill_table(small, .Lengths, 7u64, mut codes)?
+        let i: u64 = 0
+        while i < n_lit + n_dist {
+            while d.count < 7 {
+                d.bits = d.bits | (d.input.view_of()[d.at].to_u64() << d.count)
+                d.at += 1
+                d.count += 8
+            }
+            let e = codes[d.bits & 127]
+            if (e & IS_BAD) != 0u32 { fail Damage.Corrupt }
+            let used = (e & 15u32).to_u64()
+            d.bits = d.bits >> used
+            d.count -= used
+            let sym = (e >> 16u32).to_u64()
+            if sym < 16 {
+                lengths[i] = sym.to_u8()
+                i += 1
+                continue
+            }
+            if sym == 16 && i == 0 { fail Damage.Corrupt }
+            let value: u8 = if sym == 16 { lengths[i - 1] } else { 0u8 }
+            let times = if sym == 16 { get_bits(mut d, 2) + 3 } else if sym == 17 { get_bits(mut d, 3) + 3 } else { get_bits(mut d, 7) + 11 }
+            if times > n_lit + n_dist - i { fail Damage.Corrupt }
+            for k in 0..times { lengths[i + k] = value }
+            i += times
+        }
+        // without an end mark the block could not end
+        if lengths[256] == 0u8 { fail Damage.Corrupt }
+    }
+    // a whole byte still waiting in `bits` was not used
+    if d.at - d.count / 8 > d.real { fail Damage.CutShort }
+    d.fixed = false
+    fill_table(lengths[0..n_lit], .Literals, ROOT_LIT, mut d.lit.view_of_mut())?
+    fill_table(lengths[n_lit..n_lit + n_dist], .Distances, ROOT_DIST, mut d.dist.view_of_mut())?
+    d.fixed = kind == 1
+    d.stage = .Codes
+}
+
+/// What a symbol means, without its code length.
+fn meaning(sym: u64, of: Alphabet64) -> u32 {
+    match of {
+        .Lengths => sym.to_u32() << 16u32,
+        .Literals => {
+            if sym < 256 { return IS_LITERAL | (sym.to_u32() << 16u32) }
+            if sym == 256 { return IS_END }
+            if sym > 285 { return IS_BAD }
+            (LENGTH_BASE[sym - 257].to_u32() << 16u32) | (LENGTH_EXTRA[sym - 257].to_u32() << 4u32)
+        },
+        .Distances => {
+            // 1 2 3 4, then two codes for every number of extra bits
+            if sym < 4 { return (sym.to_u32() + 1u32) << 16u32 }
+            if sym > 31 { return IS_BAD }
+            let extra = (sym.to_u32() - 2u32) / 2u32
+            let base = ((2u32 + (sym.to_u32() & 1u32)) << extra) + 1u32
+            (base << 16u32) | (extra << 4u32)
+        },
+    }
+}
+
+/// Code lengths -> lookup table: `root` bits at once, longer codes through a second small table.
+/// Refused like in the library's Deflate: more codes than fit, and gaps, except a single code of
+/// one bit (and, for distances, no code at all: a block of literals only).
+fn fill_table(lengths: [u8], of: Alphabet64, root: u64, mut table: [u32]) fails { Damage } {
+    let counts: [u64; 16] = [0u64; 16]
+    for i in 0..lengths.len() { counts[(lengths[i] & 15u8).to_u64()] += 1 }
+    counts[0] = 0u64
+    let used: u64 = 0
+    let space: u64 = 0
+    for n in 1..16u64 {
+        used += counts[n]
+        space += counts[n] << (15 - n)
+    }
+    if space > 32768 { fail Damage.Corrupt }
+    let single = used == 1 && counts[1] == 1
+    let none = used == 0 && of is .Distances
+    if space != 32768 && !none && !(single && !(of is .Lengths)) { fail Damage.Corrupt }
+    let size = 1u64 << root
+    for i in 0..size { table[i] = IS_BAD }
+    // first code of every length
+    let next: [u64; 17] = [0u64; 17]
+    for n in 1..16u64 { next[n + 1] = (next[n] + counts[n]) << 1 }
+    // the longest code behind every root entry decides the size of its second table
+    let free = size
+    let codes: [u16; 320] = [0u16; 320]
+    let longest: [u8; 2048] = [0u8; 2048]
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        let code = next[n]
+        next[n] += 1
+        let turned: u64 = 0
+        for k in 0..n { turned |= ((code >> k) & 1) << (n - 1 - k) }
+        codes[i] = turned.to_u16()
+        if n > root {
+            let r = turned & (size - 1)
+            if lengths[i] > longest[r] { longest[r] = lengths[i] }
+        }
+    }
+    for r in 0..size {
+        if longest[r] == 0u8 { continue }
+        let more = longest[r].to_u64() - root
+        if free + (1u64 << more) > table.len() { fail Damage.Corrupt }
+        table[r] = IS_SUB | (free.to_u32() << 16u32) | more.to_u32()
+        for k in 0..1u64 << more { table[free + k] = IS_BAD }
+        free += 1u64 << more
+    }
+    for i in 0..lengths.len() {
+        let n = lengths[i].to_u64()
+        if n == 0 { continue }
+        let e = meaning(i, of) | n.to_u32()
+        let turned = codes[i].to_u64()
+        if n <= root {
+            let k = turned
+            while k < size { table[k] = e; k += 1u64 << n }
+        } else {
+            let s = table[turned & (size - 1)]
+            let start = (s >> 16u32).to_u64()
+            let end = 1u64 << (s & 15u32).to_u64()
+            let k = turned >> root
+            while k < end { table[start + k] = e; k += 1u64 << (n - root) }
+        }
+    }
+}
+
+struct Run {
+    at: u64
+    bits: u64
+    count: u64
+    pos: u64
+}
+
+const RAN_ON: u64 = 0
+const RAN_END: u64 = 1
+const RAN_BAD: u64 = 2
+
+/// The main loop: symbols until the end of the block, or until input or output room run short.
+/// `out` has room for one longest copy and the spill behind `limit`.
+@inline(never)
+@overflow(wrap)
+fn run_codes(input: [u8], lit: [u32], dist: [u32], mut out: [u8], limit: u64, mut r: Run) -> u64 {
+    let size = input.len()
+    let room = out.len()
+    if size < TURN || size > (1u64 << 40) || room > (1u64 << 40) || limit > room || room - limit < LONGEST + SPILL { return RAN_ON }
+    if lit.len() < LIT_ROOM || dist.len() < DIST_ROOM { return RAN_BAD }
+    let safe = size - TURN
+    let at = r.at
+    let bits = r.bits
+    let count = r.count & 63
+    let p = r.pos
+    let how = RAN_ON
+    while p <= limit && at <= safe {
+        // at least 56 bits; bits above `count` are already the right ones and are read again
+        bits |= std.bytes.load_u64_le(input, at) << count
+        at += (63 ^ count) >> 3
+        count |= 56
+        let e = lit[bits & 2047]
+        if (e & IS_LITERAL) != 0u32 {
+            out[p] = (e >> 16u32).to_u8()
+            p += 1
+            bits >>= (e & 15u32).to_u64()
+            count -= (e & 15u32).to_u64()
+            e = lit[bits & 2047]
+            if (e & IS_LITERAL) != 0u32 {
+                out[p] = (e >> 16u32).to_u8()
+                p += 1
+                bits >>= (e & 15u32).to_u64()
+                count -= (e & 15u32).to_u64()
+                e = lit[bits & 2047]
+                if (e & IS_LITERAL) != 0u32 {
+                    out[p] = (e >> 16u32).to_u8()
+                    p += 1
+                    bits >>= (e & 15u32).to_u64()
+                    count -= (e & 15u32).to_u64()
+                    continue
+                }
+            }
+        }
+        // 34 bits or more are left; a length needs at most 15 + 16
+        if (e & NOT_PLAIN) != 0u32 {
+            if (e & IS_SUB) != 0u32 {
+                e = lit[((e >> 16u32).to_u64() + ((bits >> ROOT_LIT) & ((1u64 << (e & 15u32).to_u64()) - 1))) & (LIT_ROOM - 1)]
+                if (e & IS_LITERAL) != 0u32 {
+                    out[p] = (e >> 16u32).to_u8()
+                    p += 1
+                    bits >>= (e & 15u32).to_u64()
+                    count -= (e & 15u32).to_u64()
+                    continue
+                }
+            }
+            if (e & NOT_PLAIN) != 0u32 {
+                if (e & IS_END) == 0u32 { how = RAN_BAD; break }
+                bits >>= (e & 15u32).to_u64()
+                count -= (e & 15u32).to_u64()
+                how = RAN_END
+                break
+            }
+        }
+        let code = (e & 15u32).to_u64()
+        let extra = ((e >> 4u32) & 31u32).to_u64()
+        let length = (e >> 16u32).to_u64() + ((bits >> code) & ((1u64 << extra) - 1))
+        bits >>= code + extra
+        count -= code + extra
+        // a distance needs at most 15 + 14
+        if count < 29 {
+            bits |= std.bytes.load_u64_le(input, at) << count
+            at += (63 ^ count) >> 3
+            count |= 56
+        }
+        let f = dist[bits & 1023]
+        if (f & NOT_PLAIN) != 0u32 {
+            if (f & IS_SUB) != 0u32 { f = dist[((f >> 16u32).to_u64() + ((bits >> ROOT_DIST) & ((1u64 << (f & 15u32).to_u64()) - 1))) & (DIST_ROOM - 1)] }
+            if (f & NOT_PLAIN) != 0u32 { how = RAN_BAD; break }
+        }
+        let code2 = (f & 15u32).to_u64()
+        let extra2 = ((f >> 4u32) & 31u32).to_u64()
+        let back = (f >> 16u32).to_u64() + ((bits >> code2) & ((1u64 << extra2) - 1))
+        bits >>= code2 + extra2
+        count -= code2 + extra2
+        // `out` starts with everything that may be referred to: all output so far or its last 64 KB
+        if back == 0 || back > p { how = RAN_BAD; break }
+        let end = p + length
+        if back >= 32 {
+            let q = p
+            while true {
+                std.simd.u8x32.store(std.simd.u8x32.load(out, q - back), mut out, q)
+                q += 32
+                if q >= end { break }
+            }
+        } else {
+            copy_near(mut out, p, back, end)
+        }
+        p = end
+    }
+    // give whole unused bytes back
+    at -= count >> 3
+    count &= 7
+    bits &= (1u64 << count) - 1
+    r = Run { at: at, bits: bits, count: count, pos: p }
+    how
+}
+
+/// A copy from less than 32 bytes back: the pattern is doubled until whole blocks can be copied.
+@inline(never)
+@overflow(wrap)
+fn copy_near(mut out: [u8], p: u64, back: u64, end: u64) {
+    if back == 1 {
+        let same = std.simd.u8x32.splat(out[p - 1])
+        let q = p
+        while q < end {
+            std.simd.u8x32.store(same, mut out, q)
+            q += 32
+        }
+        return
+    }
+    let from = p - back
+    let q = p
+    let far = back
+    while far < 32 && q < end {
+        // the first `far` bytes of this block are right, the rest is written again
+        std.simd.u8x32.store(std.simd.u8x32.load(out, from), mut out, q)
+        q += far
+        far += far
+    }
+    while q < end {
+        std.simd.u8x32.store(std.simd.u8x32.load(out, q - far), mut out, q)
+        q += 32
+    }
+}

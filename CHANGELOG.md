@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2
+
+- Opens, checks and unpacks zips that Windows itself made of very big files. Windows uses the method Deflate64 there, and
+  0.9.1 refused it with "unsupported compression method 9". Packing did not change
+
 ## 0.9.1
 
 - Right-click with several files and folders selected: "Pack with Kitsune Zip" makes one zip with all of them, with

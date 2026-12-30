@@ -114,6 +114,7 @@ def round_trips():
     say(tree(d) == before, "the originals are unchanged")
     makers = {"Python": None}
     if os.path.exists(SEVEN):
+        makers["7-Zip with Deflate64"] = lambda z: subprocess.run([SEVEN, "a", "-tzip", "-mm=Deflate64", "-mmt" + args.threads, z, "."], cwd=d, capture_output=True, creationflags=FLAGS, stdin=subprocess.DEVNULL, check=True)
         makers["7-Zip"] = lambda z: subprocess.run([SEVEN, "a", "-tzip", "-mmt" + args.threads, z, "."], cwd=d, capture_output=True, creationflags=FLAGS, stdin=subprocess.DEVNULL, check=True)
     for who, make in makers.items():
         z, o = os.path.join(TOP, f"by_{who}.zip"), os.path.join(TOP, "o")
@@ -128,6 +129,12 @@ def round_trips():
         say(run("unpack", z, o)[0] == 0, f"unpack a zip made by {who}")
         same(before, tree(o), f"packed by {who}, unpacked here")
         rm(o)
+    z, o = os.path.join(TOP, "d64.zip"), os.path.join(TOP, "o")
+    with open(z, "wb") as f:
+        f.write(build([entry("a.txt"), entry("stored blocks.bin", RAND, 9), entry("long copy.txt", b"x" * 65539, 9, comp=LONG_COPY), entry("empty.txt", b"", 9), entry("c.bin", RAND[:500], 0)]))
+    code, text = run("unpack", z, o)
+    say(code == 0 and {n: h for n, (h, _) in tree(o)[0].items()} == {n: hashlib.sha256(b).hexdigest() for n, b in {"a.txt": b"hello world " * 20, "stored blocks.bin": RAND, "long copy.txt": b"x" * 65539, "empty.txt": b"", "c.bin": RAND[:500]}.items()}, f"Deflate64 beside Stored and Deflate {ascii(text)[:200] if code else ''}")
+    rm(o)
     rm(d)
 
 
@@ -137,6 +144,9 @@ def entry(name, data=b"hello world " * 20, method=8, **o):
     if method == 8:
         c = zlib.compressobj(6, zlib.DEFLATED, -15)
         comp = c.compress(data) + c.flush()
+    elif method == 9:  # Deflate64: stored blocks are enough here
+        parts = [data[i:i + 65535] for i in range(0, len(data), 65535)] or [b""]
+        comp = b"".join(struct.pack("<BHH", i == len(parts) - 1, len(p), len(p) ^ 0xFFFF) + p for i, p in enumerate(parts))
     else:
         comp = data
     return dict(name=name, comp=o.get("comp", comp), method=method, crc=o.get("crc", zlib.crc32(data)),
@@ -160,6 +170,7 @@ def build(entries, count=None, cd_shift=0):
 BIG = (b"the quick brown fox jumps over the lazy dog\n" * 200000)  # 8.8 MB, takes the streaming path
 RAND = random.Random(5).randbytes(5_000_000)
 good = entry("ok.txt")
+LONG_COPY = bytes.fromhex("ab18fdff0700")  # Deflate64: an x, then one copy of 65,538 bytes
 
 
 def with_bad(*bad):
@@ -212,6 +223,13 @@ cases = {
     "count_too_low": build([good, entry("b.txt")], count=1),
     "count_too_high": build([good, entry("b.txt")], count=9000),
     "cd_offset_wrong": build([good], cd_shift=1),
+    "deflate64_crc": with_bad(entry("b.txt", RAND[:200000], 9, crc=123)),
+    "deflate64_cut": with_bad(entry("b.txt", RAND[:200000], 9, comp=entry("x", RAND[:200000], 9)["comp"][:-7])),
+    "deflate64_junk": with_bad(entry("b.txt", RAND[:200000], 9, comp=entry("x", RAND[:200000], 9)["comp"] + b"junk")),
+    "deflate64_too_long": with_bad(entry("b.txt", RAND[:200000], 9, usize=199999)),
+    "deflate64_too_short": with_bad(entry("b.txt", RAND[:200000], 9, usize=200001)),
+    "deflate64_bomb": with_bad(entry("b.txt", b"x" * 65539, 9, comp=LONG_COPY, usize=100)),
+    "deflate64_far_back": with_bad(entry("b.txt", b"", 9, comp=bytes.fromhex("030200"), usize=3)),
     "method_bzip2": with_bad(entry("b.txt", method=12)),
     "late_failure": build([good, *[entry(f"d/{i}.txt") for i in range(600)], entry("d/zz.txt", crc=1)]),
     "long_component": with_bad(entry("x" * 300)),
@@ -363,7 +381,7 @@ def long_names():
 
 def random_damage():
     rng = random.Random(args.seed)
-    base = build([entry("a.txt"), entry("dir/b.bin", RAND[:3000], 0), entry("dir/c.txt", BIG[:300000]), entry("empty", b"", 0)])
+    base = build([entry("a.txt"), entry("dir/b.bin", RAND[:3000], 0), entry("dir/c.txt", BIG[:300000]), entry("empty", b"", 0), entry("e.bin", RAND[:70000], 9)])
     big = build([entry("a.txt"), entry("b.txt", BIG)])
     codes, bad, n = {}, [], 60 if args.quick else 600
     for i in range(n):

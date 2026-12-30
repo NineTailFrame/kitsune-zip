@@ -2,7 +2,7 @@
 /// user or the PC, and only ever says "there is a newer one": nothing is downloaded or installed.
 namespace packer
 
-pub const VERSION: str = "0.9.1"
+pub const VERSION: str = "0.9.2"
 /// "owner/name" on GitHub.
 pub const REPOSITORY: str = "NineTailFrame/kitsune-zip"
 /// what `fetch` says when GitHub answers "not found": the repository is private or has no release

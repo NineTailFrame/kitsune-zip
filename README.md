@@ -52,9 +52,11 @@ If you would rather not trust a program from strangers, build it yourself (below
 
 ## Honest limits
 
-- Needs 64-bit Windows 10 (version 1607) or later on an Intel or AMD processor. So far it was only tested on Windows 11.
+- Needs 64-bit Windows 10 (version 1607) or later on an Intel or AMD processor. Tested on Windows 11, and its command-line part also on
+  Windows Server 2022 and 2025. Not tested on Windows 10. A zip it made also opened correctly on a Mac.
 - Not reviewed by many people, and not signed.
-- `.zip` only, with the ordinary methods (Stored and Deflate). No passwords, no `.7z`, no `.rar`, no split zips.
+- `.zip` only. It reads the methods Stored, Deflate and Deflate64 (Windows uses the last one for very big files) and writes
+  Stored and Deflate. No passwords, no `.7z`, no `.rar`, no split zips.
 - Not for backups of Windows or of installed programs: permissions, attributes (read-only, hidden) and extra data streams
   are not kept, and links are skipped. Dates are kept to the second; dates before 1696 or after 2234 are not kept (they come back as 1901 or 2038).
 - **Names in some zips are a guess.** Older zips, and those of Windows' `tar`, often do not say how letters like å, ž or я are
@@ -66,9 +68,20 @@ If you would rather not trust a program from strangers, build it yourself (below
 - It is not a virus scanner.
 - After unpacking, files are not forced to disk one by one: after a power cut right then, unpack again.
 - **7-Zip is better** at small sizes (its zips are a little smaller, its own `.7z` format clearly smaller), knows many
-  more formats and passwords, uses less processor time on very many tiny files, and has years of use behind it.
+  more formats and passwords, and has years of use behind it.
 
-We make no speed claims yet: our measurements were taken on a PC that was busy with other work.
+Seconds to pack / unpack, median of 2 to 5 runs on one PC, smaller is better:
+
+| Test files | Kitsune Zip | 7-Zip (default) | Windows Explorer |
+|---|---:|---:|---:|
+| 5,000 small files, 91 MB | 0.69 / 0.70 | 1.15 / 3.47 | 5.66 / 26.0 |
+| Mixed folder, 616 MB | 1.60 / 0.36 | 5.18 / 3.26 | 20.7 / 9.27 |
+| Already compressed files, 502 MB | 0.87 / 0.16 | 2.21 / 0.59 | 14.8 / 4.63 |
+| One big file, 4,400 MB | 12.2 / 7.13 | 271 / 15.5 | 166 / 33.1 |
+
+Our zips came out up to about 1 % larger than 7-Zip's. 7-Zip can also be told to be fast (`-mx=1`): then it packs the small files in
+0.75 s and the mixed folder in 1.85 s. Measured with version 0.9.1 on an older 6-core PC with Windows Defender's live protection
+off; with it on, and on your PC, the numbers will differ. All details and what 7-Zip does better: [docs/SPEED.md](docs/SPEED.md).
 
 ## Build it yourself
 
