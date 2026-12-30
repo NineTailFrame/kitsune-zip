@@ -6,7 +6,8 @@ A small zip program for Windows. It packs files and folders into ordinary `.zip`
 lets you look inside before you unpack. It is written in [Blood](https://github.com/anomalyco/blood), and a fox in a zip
 bag shows how far it is.
 
-**This is a new program in a young, pre-alpha language. Please do not let it hold your only copy of anything.**
+**Fresh out of the workshop.** We tested it hard: thousands of damaged and hostile zips, files over 4 GB, and every new zip
+is read back before it counts as done. Still, as with any new program, keep a backup of what matters to you.
 
 ## What it does
 
@@ -54,7 +55,7 @@ If you would rather not trust a program from strangers, build it yourself (below
 
 - Needs 64-bit Windows 10 (version 1607) or later on an Intel or AMD processor. Tested on Windows 11, and its command-line part also on
   Windows Server 2022 and 2025. Not tested on Windows 10. A zip it made also opened correctly on a Mac.
-- Not reviewed by many people, and not signed.
+- New, not reviewed by many people yet, and not signed. The language it is written in, Blood, calls itself pre-alpha.
 - `.zip` only. It reads the methods Stored, Deflate and Deflate64 (Windows uses the last one for very big files) and writes
   Stored and Deflate. No passwords, no `.7z`, no `.rar`, no split zips.
 - Not for backups of Windows or of installed programs: permissions, attributes (read-only, hidden) and extra data streams
