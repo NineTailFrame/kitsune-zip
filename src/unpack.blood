@@ -432,6 +432,8 @@ pub struct Done {
     untimed: bool
     unmarked: bool
     error: str
+    /// the contents are damaged (not: the zip could not be read)
+    broken: bool
 }
 
 /// Counts the bytes, writes them when unpacking, and stops on Ctrl+C.
@@ -542,7 +544,7 @@ pub struct Target {
 }
 
 fn entry_failed(created: bool, error: str) -> Done {
-    Done { created: created, untimed: false, unmarked: false, error: error.clone() }
+    Done { created: created, untimed: false, unmarked: false, error: error.clone(), broken: false }
 }
 
 fn one_file(src: std.os.Fd, to: Target, e: Entry, write: bool, id: u64, m: Meter) -> Done needs { std.sys.Fs, Kernel } {
@@ -565,14 +567,14 @@ fn one_file(src: std.os.Fd, to: Target, e: Entry, write: bool, id: u64, m: Meter
             decode(src, h, e, true, m)?
             let unmarked = to.mark.len() > 0 && (m.no_streams || !put_mark(path, to.mark.view_of()))
             let untimed = m.fail_times || !set_written(h, e.mtime)
-            Done { created: true, untimed: untimed, unmarked: unmarked, error: "" }
+            Done { created: true, untimed: untimed, unmarked: unmarked, error: "", broken: false }
         } else {
             decode(src, NO_HANDLE, e, false, m)?
             entry_failed(false, "")
         }
     } catch {
         std.sys.IoError { kind, path } => entry_failed(created, io_text(kind, shortened(e.name))),
-        Bad { why } => entry_failed(created, why.clone()),
+        Bad { why } => Done { created: created, untimed: false, unmarked: false, error: why.clone(), broken: true },
     }
     if h != NO_HANDLE && !close_checked(h) && done.error == "" { return entry_failed(created, "could not be finished on disk: ${shortened(e.name)}") }
     done
@@ -586,7 +588,8 @@ fn some_files(archive: str, to: Target, entries: Vec<Entry>, ids: Vec<u64>, from
         defer std.sys.Fs.close(move src) catch { _ => () }
         for i in from..until {
             let done = one_file(src, to, entries[i], write, ids[i], m)
-            let stop = done.error != ""
+            // a check for damage goes on, so that it can name every damaged file
+            let stop = done.error != "" && !(done.broken && !write && m.job == 2)
             out.push(move done)
             if stop { break }
         }
@@ -603,12 +606,15 @@ pub struct Ran {
     bytes: u64
     failure: str
     made: Vec<str>
+    /// a check for damage: how many files are damaged, and the first of their names
+    broken: u64
+    damaged: Vec<str>
 }
 
 /// Decodes all entries, several at once; with `write` they go under the target.
 pub fn run_entries(archive: str, to: Target, entries: Vec<Entry>, ids: Vec<u64>, threads: u64, write: bool, m: Meter) -> Ran
 needs { std.sys.Fs, std.tasks.Tasks, Kernel } {
-    let ran = Ran { files: 0u64, untimed: 0u64, unmarked: 0u64, bytes: 0u64, failure: "", made: [] }
+    let ran = Ran { files: 0u64, untimed: 0u64, unmarked: 0u64, bytes: 0u64, failure: "", made: [], broken: 0u64, damaged: [] }
     let first: u64 = 0
     while first < entries.len() && ran.failure == "" {
         if m.stopped() { ran.failure = "stopped"; break }
@@ -621,7 +627,10 @@ needs { std.sys.Fs, std.tasks.Tasks, Kernel } {
                 if results[g][k].untimed { ran.untimed += 1 }
                 if results[g][k].unmarked { ran.unmarked += 1 }
                 if results[g][k].created { ran.made.push("${to.root}/${entries[i].name}") }
-                if results[g][k].error != "" {
+                if results[g][k].broken && !write && m.job == 2 {
+                    ran.broken += 1
+                    if ran.damaged.len() < 1000 { ran.damaged.push(entries[i].name.clone()) }
+                } else if results[g][k].error != "" {
                     ran.failure = results[g][k].error.clone()
                 } else if !entries[i].is_dir {
                     ran.files += 1
@@ -979,6 +988,18 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, 
     }
 }
 
+/// What a check says when files are damaged. `names` may hold fewer than `broken`.
+pub fn damage_lines(names: Vec<str>, broken: u64, good: u64) -> Vec<str> {
+    let what: str = if broken == 1 { "1 file is damaged" } else { "$broken files are damaged" }
+    let rest: str = if good == 1 { "the other one is all right" } else { "the other $good are all right" }
+    let lines: Vec<str> = ["error: this zip is damaged. Of its ${broken + good} files, $what; $rest."]
+    if good == 0 { lines = ["error: this zip is damaged, and so are all $broken files in it."] }
+    if broken + good == 1 { lines = ["error: this zip is damaged, and so is the only file in it."] }
+    for n in names { lines.push("damaged: ${shortened(n)}") }
+    if names.len() < broken { lines.push("... and ${broken - names.len()} more") }
+    lines
+}
+
 fn test_inner(archive: str, entries: Vec<Entry>, o: Opts, m: Meter, total: u64) -> Report needs { std.sys.Fs, std.tasks.Tasks, Kernel } {
     let ids: Vec<u64> = []
     for i in 0..entries.len() { ids.push(i) }
@@ -986,7 +1007,9 @@ fn test_inner(archive: str, entries: Vec<Entry>, o: Opts, m: Meter, total: u64) 
     let ran = run_entries(archive, Target { root: "", real: [], mark: [] }, entries, ids, o.threads, false, m)
     if m.stopped() { return Report { code: 130u8, lines: [if m.stop_event != 0 { "stopped" } else { "stopped by Ctrl+C" }] } }
     if ran.failure != "" { return Report { code: 1u8, lines: ["error: ${ran.failure}"] } }
-    Report { code: 0u8, lines: ["tested ${entries.len()} entries, ${ran.files} files, ${ran.bytes} bytes OK"] }
+    if ran.broken > 0 { return Report { code: 1u8, lines: damage_lines(ran.damaged, ran.broken, ran.files) } }
+    let checked: str = if ran.files == 0 { "there are no files in this zip" } else if ran.files == 1 { "1 file checked" } else { "${ran.files} files checked" }
+    Report { code: 0u8, lines: ["No damage found: $checked (${ran.bytes} bytes)."] }
 }
 
 pub fn test_archive(archive: str, o: Opts) -> u8

@@ -14,6 +14,7 @@ pub shareable extern service Gui {
     fn dispatch(@ptr message: [u8]) -> u64 = "DispatchMessageW"
     fn is_window(window: u64) -> i32 = "IsWindow"
     fn destroy(window: u64) -> i32 = "DestroyWindow"
+    fn place(window: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
     fn show(window: u64, how: i32) -> i32 = "ShowWindow"
     fn invalidate(window: u64, @ptr rect: [i32], erase: i32) -> i32 = "InvalidateRect"
     fn dpi_aware(context: u64) -> u64 = "SetThreadDpiAwarenessContext"
@@ -134,6 +135,15 @@ pub fn open_picture(state: u64) -> Picture needs { Gui, Kernel } {
         p.window = 0u64
     }
     p
+}
+
+/// Above the other windows once, without taking the keyboard: started by the menu, the picture could
+/// otherwise open behind the window that was clicked.
+pub fn Picture.to_front(p: Picture) needs { Gui } {
+    if p.window == 0 { return }
+    // on top of everything, and straight back among the normal windows; no move, no size, no activation
+    let _ = Gui.place(p.window, -1i64, 0i32, 0i32, 0i32, 0i32, 0x13u32)
+    let _ = Gui.place(p.window, -2i64, 0i32, 0i32, 0i32, 0i32, 0x13u32)
 }
 
 /// `percent` of the whole job; `blink` flips about once a second while work runs. Only the

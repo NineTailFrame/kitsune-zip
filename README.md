@@ -2,7 +2,7 @@
 
 # Kitsune Zip
 
-A small zip program for Windows. It packs files and folders into ordinary `.zip` files, unpacks them, tests them, and
+A small zip program for Windows. It packs files and folders into ordinary `.zip` files, unpacks them, checks them for damage, and
 lets you look inside before you unpack. It is written in [Blood](https://github.com/anomalyco/blood), and a fox in a zip
 bag shows how far it is.
 
@@ -10,7 +10,7 @@ bag shows how far it is.
 
 ## What it does
 
-- **Right-click menu:** Pack, Unpack, Test and Look inside. It is off until you switch it on, and it can be removed completely.
+- **Right-click menu:** Pack (one or many files and folders into one zip), Unpack, Look inside and Check for damage. It is off until you switch it on, and it can be removed completely.
 - **Look inside:** walk through the folders, sort, type to filter, unpack all or only what you select. Nothing is unpacked until you ask.
 - **Careful with your files:** it never writes over an existing zip or into a folder with something in it. A new zip gets
   its name only after it was written and read back; a new folder only when every file in it is right.
@@ -29,6 +29,7 @@ Zips over 4 GB, long paths, emoji and letters like æ, ø and å work, also in z
 2. Unpack it into a folder of its own that can stay where it is.
 3. For the right-click menu: double-click `menu_on.bat`, read what it shows, answer Y. It needs no administrator rights
    and changes only your own user's settings. On Windows 11 the entries are under "Show more options".
+   "Check for damage" finds broken contents; it is not a virus check.
 
 You can also drag files onto `kitsunezip.exe`, or use it in a terminal:
 

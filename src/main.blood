@@ -35,6 +35,8 @@ pub struct Opts {
     /// jobs of the look window: the event that ends them, and the mark the archive must still have
     stop_event: u64 = 0
     expect: str = ""
+    /// a selection from the right-click menu: this many names come through the input
+    names: u64 = 0
 }
 
 fn usage() -> str {
@@ -147,8 +149,8 @@ fn run(args: Vec<str>, base: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             i += 2
             continue
         }
-        if (args[i] == "--stop-event" || args[i] == "--expect") && i + 1 < args.len() {
-            if args[i] == "--expect" { o.expect = args[i + 1].clone() } else { o.stop_event = std.num.parse_u64(args[i + 1]) catch { _ => 0u64 } }
+        if (args[i] == "--stop-event" || args[i] == "--expect" || args[i] == "--names") && i + 1 < args.len() {
+            if args[i] == "--expect" { o.expect = args[i + 1].clone() } else if args[i] == "--names" { o.names = std.num.parse_u64(args[i + 1]) catch { _ => 0u64 } } else { o.stop_event = std.num.parse_u64(args[i + 1]) catch { _ => 0u64 } }
             i += 2
             continue
         }
@@ -202,7 +204,17 @@ fn run(args: Vec<str>, base: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     // the right-click menu: this program has no text window, so boxes tell what it would have shown
     if window && !bad && !o.boxes && pos.len() > 0 && no_console() {
         for job in ["pack", "pack-here", "unpack", "unpack-here", "test"] {
-            if pos[0] == job { return menu_job(args, job == "test") }
+            if pos[0] == job { return menu_job(args, job == "test", []) }
+        }
+    }
+    if !bad && o.names > 0 {
+        let given: Option<Vec<str>> = if o.boxes && pos.len() == 1 && pos[0] == "pack-here" { read_feed(o.names) } else { .None }
+        if given is .Some(list) {
+            for p in list { pos.push(p.clone()) }
+        } else {
+            say("error: the names of the selected items did not all arrive, nothing was packed")
+            bad = true
+            code = 1u8
         }
     }
     if !bad { code = command(pos, o) }
@@ -251,8 +263,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
             let _ = Kernel.set_dll_dirs(0x800u32)
             short_tmp()
             let o = test_hooks(Opts {})
+            let args = std.os.args()
+            // a click on "Pack with Kitsune Zip": Windows adds the second word itself
+            if args.len() == 2 && args[0] == "menu-pack" && std.text.upper(args[1]) == "-EMBEDDING" && no_console() {
+                return provide { Com } { serve_menu() }
+            }
             let page: u32 = if std.sys.Stdio.is_tty(1i32) { utf8_console() } else { 0u32 }
-            let code = run(std.os.args(), o)
+            let code = run(args, o)
             restore_console(page)
             code
         }

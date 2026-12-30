@@ -1,0 +1,37 @@
+namespace packer
+
+test "only whole ordinary paths are taken" {
+    for p in ["C:\\a", "z:\\æ ø\\日本.txt", "\\\\server\\share\\x", "\\\\?\\C:\\long\\x", "C:\\"] { assert full_name(p) }
+    for p in ["", "a.txt", "\\a", "C:a", "C:/a", "\\\\.\\PhysicalDrive0", "\\\\?\\Volume{1}\\x", "::{20D04FE0}", "C:\\a.", "C:\\a \\b", "C:\\a\nb", "\\\\\\x", "1:\\x"] { assert !full_name(p) }
+}
+
+test "one name missing or too many: nothing is packed" {
+    let two: Vec<str> = ["C:\\a", "C:\\b"]
+    let (names, why) = checked_selection(two, 2u64)
+    assert names.len() == 2 && why == ""
+    for n in [0u64, 1u64, 3u64] {
+        let (none, says) = checked_selection(two, n)
+        assert none.len() == 0 && says != ""
+    }
+    let odd: Vec<str> = ["C:\\a", "?"]
+    let (no, tells) = checked_selection(odd, 2u64)
+    assert no.len() == 0 && std.text.contains(tells, "(1 of 2)")
+    let same: Vec<str> = ["C:\\a", "C:\\a"]
+    let (once, fine) = checked_selection(same, 2u64)
+    assert once.len() == 1 && fine == ""
+}
+
+test "names reach the second copy whole or not at all" {
+    let names: Vec<str> = ["C:\\a & b %x%.txt", "D:\\日本 \"æøå\""]
+    let feed = as_feed(names)
+    if from_feed(feed.view_of(), 2u64) is .Some(back) { assert back.len() == 2 && back[0] == names[0] && back[1] == names[1] } else { assert false }
+    assert from_feed(feed.view_of(), 1u64).is_none() && from_feed(feed.view_of(), 3u64).is_none()
+    for n in 0..feed.len() { assert from_feed(feed.view_of()[0..n], 2u64).is_none() }
+}
+
+test "a check names the damaged files" {
+    let one: Vec<str> = ["x.txt"]
+    let lines = damage_lines(one, 1u64, 4u64)
+    assert lines[0] == "error: this zip is damaged. Of its 5 files, 1 file is damaged; the other 4 are all right." && lines[1] == "damaged: x.txt" && lines.len() == 2
+    assert damage_lines(one, 3u64, 0u64).len() == 3
+}

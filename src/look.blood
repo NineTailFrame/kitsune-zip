@@ -130,10 +130,10 @@ fn arrange(main: u64, list: u64, up: u64, path: u64, edit: u64, all: u64, select
     let y = h - line * 2i32 - gap * 2i32
     let _ = Look.move_window(all, gap, y, button, line, 1i32)
     let _ = Look.move_window(selected, gap * 2i32 + button, y, button + 30i32 * s / 100i32, line, 1i32)
-    let _ = Look.move_window(check, gap * 3i32 + button * 2i32 + 30i32 * s / 100i32, y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(check, gap * 3i32 + button * 2i32 + 30i32 * s / 100i32, y, button + 12i32 * s / 100i32, line, 1i32)
     let _ = Look.move_window(about, std.num.max(w - small - 20i32 * s / 100i32 - gap, 0i32), y, small + 20i32 * s / 100i32, line, 1i32)
     let _ = Look.move_window(update, std.num.max(w - (small + 20i32 * s / 100i32) * 2i32 - gap * 2i32, 0i32), y, small + 20i32 * s / 100i32, line, 1i32)
-    let _ = Look.move_window(stop, gap * 4i32 + button * 2i32 + 30i32 * s / 100i32 + small + 20i32 * s / 100i32, y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(stop, gap * 4i32 + button * 3i32 + 42i32 * s / 100i32, y, small + 20i32 * s / 100i32, line, 1i32)
     let _ = Look.move_window(status, gap, y + line + gap, w - gap * 2i32, line, 1i32)
 }
 

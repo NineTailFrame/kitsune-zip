@@ -1,7 +1,7 @@
-Kitsune Zip 0.9.0 - a small zip program for Windows
+Kitsune Zip 0.9.1 - a small zip program for Windows
 ==============================================
 
-What it does: packs files and folders into ordinary .zip files, unpacks them, tests them and lists them.
+What it does: packs files and folders into ordinary .zip files, unpacks them, checks them for damage and lists them.
 Windows, 7-Zip and others can open what it makes.
 
 LOOK INSIDE
@@ -11,7 +11,7 @@ LOOK INSIDE
     Unpack all        -> a new folder beside the zip (a warning or a problem shows in a box)
     Unpack selected   -> a new folder "name (selection)" beside the zip. If one of the chosen items cannot be
                          unpacked, nothing is: a box names it, take it out of the selection and try again.
-    Test              -> every file's checksum is checked
+    Check for damage  -> every file is read and compared with its checksum; damaged files are named
     Double-click a file -> only that file is unpacked, to a new folder below your temporary folder
                            (%TEMP%\KitsuneZip), and shown in Explorer. It is NOT opened or run.
                            Windows does not clear that folder by itself.
@@ -27,7 +27,7 @@ THE PROGRESS PICTURE
   A fox in a zip bag shows the progress (20 stitches = 100 %). Awake while packing, asleep when done; the
   other way round when unpacking.
   From the right-click menu there is only the fox. It goes away by itself when all went well; the result of
-  a test, a note, a warning or an error comes in a box afterwards. Closing the fox stops the job and leaves
+  a check, a note, a warning or an error comes in a box afterwards. Closing the fox stops the job and leaves
   nothing half-done. If there is too much for a box, the box names a text file with all of it (in
   %TEMP%\KitsuneZip; Windows does not clear that folder by itself).
   After dragging, a text window shows beside the fox. The command line shows the text only.
@@ -36,11 +36,22 @@ RIGHT-CLICK MENU
   Double-click menu_on.bat once, read what it shows, answer Y. menu_off.bat removes it again.
   If the menu was on from an earlier version, run menu_on.bat again: then no text window opens any more.
   On Windows 11 the entries are under "Show more options" (or Shift + right-click).
-    folder or one file:  Pack with Kitsune Zip     -> a .zip beside it
+    files and folders:   Pack with Kitsune Zip     -> ONE .zip with everything you selected, beside it
     .zip file:           Look inside with Kitsune Zip -> the list described above
                          Unpack with Kitsune Zip   -> a folder beside it
-                         Test with Kitsune Zip     -> every file's checksum is checked
-  The entries show for ONE selected item only. For several: drag them together onto kitsunezip.exe.
+                         Check for damage with Kitsune Zip -> "No damage found", or which files are damaged
+  "Check for damage" finds contents that broke, for example in a bad download. It is not a virus check.
+  Packing several: select them, right-click one of them, Pack. There is no limit on how many.
+    The name: one item gives its own name (photo.jpg -> photo.zip). Several give the name of the folder that the
+    first of them is in (its files -> Holiday.zip, inside the folder Holiday); straight on a drive: Archive.zip.
+    If that name is taken, it becomes "Holiday (2).zip". Nothing is written over.
+    Search results can hold two items with the same name from different folders. A zip can hold it only once, so
+    nothing is packed and a box names both.
+    If anything selected is not an ordinary file or folder, or did not arrive, nothing is packed and a box says so.
+  A .zip has no Pack entry. It goes by the item you right-click: to put a zip into a new zip together with other
+  files, right-click one of the OTHER files. To pack only zips, drag them together onto kitsunezip.exe.
+  Look inside, Unpack and Check for damage are for ONE selected zip.
+  Nothing is loaded into Explorer and nothing keeps running: Windows starts the program for each click.
   Keep this folder where it is while the menu is on (after moving it, run menu_on.bat again).
 
 OTHER WAYS

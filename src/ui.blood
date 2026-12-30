@@ -23,6 +23,8 @@ pub struct Meter {
     /// 1 pack, 2 test, 3 unpack; with `window` the picture is shown
     job: u64
     window: bool
+    /// a selection from the right-click menu
+    from_menu: bool
     verify: bool
     outcome: std.sync.Atomic<u64>
     /// the watcher has taken the progress line away; results may be printed
@@ -34,7 +36,7 @@ pub fn Meter.new(quiet: bool, fail_at: u64) -> Meter {
         streams: std.sync.Atomic.new(0u64), done: std.sync.Atomic.new(0u64), total: std.sync.Atomic.new(0u64), files: std.sync.Atomic.new(0u64),
         current: std.sync.Atomic.new(0u64), phase: std.sync.Atomic.new(0u64), written: std.sync.Atomic.new(0u64),
         stop: std.sync.Atomic.new(false), finished: std.sync.Atomic.new(false), bell: std.sync.Semaphore.new(0u64), fail_at: fail_at, fail_times: false, no_streams: false, quiet: quiet,
-        stop_event: 0u64, job: 1u64, window: false, verify: true, outcome: std.sync.Atomic.new(0u64), cleared: std.sync.Atomic.new(false),
+        stop_event: 0u64, job: 1u64, window: false, from_menu: false, verify: true, outcome: std.sync.Atomic.new(0u64), cleared: std.sync.Atomic.new(false),
     }
 }
 
@@ -84,6 +86,7 @@ pub fn duration(seconds: u64) -> str {
 pub fn watch(m: Meter, names: Vec<str>) needs { std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.tasks.Tasks, Gui, Kernel } {
     let picture = Picture { window: 0u64, child: 0u64, bitmap: 0u64, scale: 0u64, theme: 0u64, state: 0u64, filled: 0u64, lit: false }
     if m.window { picture = open_picture(if m.job == 1 { AWAKE } else { ASLEEP }) }
+    if m.from_menu { picture.to_front() }
     let started = std.perf.now_ns()
     let had_picture = picture.window != 0
     if m.window && !had_picture { say("note: the progress picture could not be opened, the work goes on without it") }

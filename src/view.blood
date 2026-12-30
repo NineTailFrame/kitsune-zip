@@ -122,8 +122,9 @@ struct Job {
 }
 
 /// A second copy of this program does the work. It gets no console (so no terminal appears); what
-/// it prints goes into a file of ours, and it shows the progress picture itself.
-fn start_job(owner: u64, arguments: str, kind: u64, mut jobs: Vec<Job>, mut counter: u64) needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
+/// it prints goes into a file of ours, and it shows the progress picture itself. `feed` is what it can
+/// read from its input (the names of a selection, too long for a command line).
+fn start_job(owner: u64, arguments: str, kind: u64, mut jobs: Vec<Job>, mut counter: u64, feed: Vec<u8>) needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
     let path: Vec<u16> = []
     for _ in 0..1024u64 { path.push(0u16) }
     let n = Look.own_path(0u64, mut path.view_of_mut(), 1023u32).to_u64()
@@ -165,6 +166,19 @@ fn start_job(owner: u64, arguments: str, kind: u64, mut jobs: Vec<Job>, mut coun
         startup[88 + i] = ((out >> (8 * i)) & 0xFF).to_u8()
         startup[96 + i] = ((out >> (8 * i)) & 0xFF).to_u8()
     }
+    let feed_in: u64 = 0
+    let feed_out: u64 = 0
+    if feed.len() > 0 {
+        if Kernel.create_pipe(mut feed_in, mut feed_out, security.view_of(), 65536u32) == 0i32 {
+            close_file(out)
+            if pipe != 0 { close_file(pipe) }
+            let _ = say_box(owner, "Could not start: Windows gave no pipe for the names. Nothing was packed.", 0x10u32)
+            return
+        }
+        // the other copy gets the reading end only, so it sees the end of the list
+        let _ = Kernel.handle_flags(feed_out, 1u32, 0u32)
+        for i in 0..8u64 { startup[80 + i] = ((feed_in >> (8 * i)) & 0xFF).to_u8() }
+    }
     let info: [u8; 24] = [0u8; 24]
     let app = wide(program)
     // an event the other copy can watch: how Stop and closing the window reach it
@@ -179,6 +193,12 @@ fn start_job(owner: u64, arguments: str, kind: u64, mut jobs: Vec<Job>, mut coun
     let command = wide("\"$program\" --boxes $quiet$extra$arguments")
     let started = Look.create_process(app.view_of(), mut command.view_of_mut(), 0u64, 0u64, 1i32, 0x08000000u32, 0u64, 0u64, startup.view_of(), mut info)
     close_file(out)
+    if feed_in != 0 { close_file(feed_in) }
+    if feed_out != 0 {
+        // a copy that cannot read all of it says so itself: it knows how many names must come
+        if started != 0i32 { try { write_handle(feed_out, feed.view_of())? } catch { std.sys.IoError { .. } => {} } }
+        close_file(feed_out)
+    }
     if started == 0i32 {
         if stop != 0 { close_file(stop) }
         if pipe != 0 { close_file(pipe) }
@@ -252,7 +272,7 @@ pub fn fitted(all: str) -> (str, bool) {
         let many: u64 = 0
         for line in lines {
             let l: str = line.clone()
-            if starts_with_any(line, ["skipped (", "MISSING: ", "really ", "note: unfinished leftover"]) {
+            if starts_with_any(line, ["skipped (", "MISSING: ", "damaged: ", "really ", "note: unfinished leftover"]) {
                 many += 1
                 if many > 5 { continue }
                 l = shortened_to(line, 100u64)
@@ -292,15 +312,15 @@ fn everything_from(pipe: u64) -> (str, bool) needs { Kernel } {
     (std.text.from_utf8_lossy(all.view_of()), lost)
 }
 
-/// Pack, Unpack and Test of the right-click menu, without a text window: a second copy does the
+/// Pack, Unpack and Check for damage of the right-click menu, without a text window: a second copy does the
 /// work and shows the picture, this one waits and shows in a box what the person must read.
-pub fn menu_job(args: Vec<str>, testing: bool) -> u8 needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
+pub fn menu_job(args: Vec<str>, testing: bool, feed: Vec<u8>) -> u8 needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
     let parts: Vec<str> = []
     for a in args { parts.push(quoted_argument(a)) }
     let _ = Gui.dpi_aware(0xFFFFFFFFFFFFFFFCu64)
     let jobs: Vec<Job> = []
     let counter: u64 = 0
-    start_job(0u64, std.text.join(parts, " "), 4u64, mut jobs, mut counter)
+    start_job(0u64, std.text.join(parts, " "), 4u64, mut jobs, mut counter, feed)
     // it has said so in a box
     if jobs.len() == 0 { return 1u8 }
     let (heard, lost) = everything_from(jobs[0].pipe)
@@ -544,7 +564,7 @@ pub fn look_inside(archive_arg: str, o: Opts) -> u8 needs { std.sys.Fs, std.sys.
         let path = control(main, "STATIC", "", 0x0000008Cu32, 112u64, font)
         let all = control(main, "BUTTON", "Unpack all", 0x00010000u32, ACT_ALL, font)
         let selected = control(main, "BUTTON", "Unpack selected", 0x00010000u32, ACT_SELECTED, font)
-        let check = control(main, "BUTTON", "Test", 0x00010000u32, ACT_TEST, font)
+        let check = control(main, "BUTTON", "Check for damage", 0x00010000u32, ACT_TEST, font)
         let about = control(main, "BUTTON", "About", 0x00010000u32, ACT_ABOUT, font)
         let update = control(main, "BUTTON", "Update", 0x00010000u32, ACT_UPDATE, font)
         let stop = control(main, "BUTTON", "Stop", 0x00010000u32, ACT_STOP, font)
@@ -684,13 +704,13 @@ pub fn look_inside(archive_arg: str, o: Opts) -> u8 needs { std.sys.Fs, std.sys.
                     } else if entries[entry].why != "" {
                         let _ = say_box(main, "This entry cannot be unpacked: ${entries[entry].why}", 0x30u32)
                     } else if !busy {
-                        start_job(main, "--expect $mark peek -- \"$archive\" $entry", 2u64, mut jobs, mut counter)
+                        start_job(main, "--expect $mark peek -- \"$archive\" $entry", 2u64, mut jobs, mut counter, [])
                     }
                 }
             } else if action == ACT_ALL {
-                start_job(main, "--expect $mark unpack-here -- \"$archive\"", 0u64, mut jobs, mut counter)
+                start_job(main, "--expect $mark unpack-here -- \"$archive\"", 0u64, mut jobs, mut counter, [])
             } else if action == ACT_TEST {
-                start_job(main, "--expect $mark test -- \"$archive\"", 1u64, mut jobs, mut counter)
+                start_job(main, "--expect $mark test -- \"$archive\"", 1u64, mut jobs, mut counter, [])
             } else if action == ACT_SELECTED {
                 let rows = picked(list)
                 let numbers: Vec<u64> = []
@@ -724,13 +744,13 @@ pub fn look_inside(archive_arg: str, o: Opts) -> u8 needs { std.sys.Fs, std.sys.
                     if s.len() > 30000 {
                         let _ = say_box(main, "Too many separate items at once. Select fewer, or whole folders.", 0x40u32)
                     } else {
-                        start_job(main, "--expect $mark unpack-some -- \"$archive\" $spec", 0u64, mut jobs, mut counter)
+                        start_job(main, "--expect $mark unpack-some -- \"$archive\" $spec", 0u64, mut jobs, mut counter, [])
                     }
                 }
             } else if action == ACT_ABOUT {
                 show_about(main)
             } else if action == ACT_UPDATE {
-                start_job(main, "update", 3u64, mut jobs, mut counter)
+                start_job(main, "update", 3u64, mut jobs, mut counter, [])
             }
             if !busy && jobs.len() > 0 {
                 let _ = Gui.show(stop, 5i32)

@@ -1,0 +1,465 @@
+/// "Pack with Kitsune Zip" on any number of selected items. Windows starts this program once when the
+/// entry is clicked and hands over the whole selection in ONE call (a "DropTarget" menu entry served by a
+/// separate program), so nothing has to be guessed about how many items will come. Nothing of ours is
+/// loaded into Explorer, and nothing keeps running: one selection, one start, one zip.
+namespace packer
+
+/// {C89A568B-B197-4706-BC38-79D52E229CA3}, the same as in menu.ps1
+const CLASS_ID: [u8; 16] = [0x8Bu8, 0x56u8, 0x9Au8, 0xC8u8, 0x97u8, 0xB1u8, 0x06u8, 0x47u8, 0xBCu8, 0x38u8, 0x79u8, 0xD5u8, 0x2Eu8, 0x22u8, 0x9Cu8, 0xA3u8]
+const UNKNOWN: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+const CLASS_FACTORY: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+const DROP_TARGET: [u8; 16] = [0x22u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8]
+
+/// how long Windows may take between starting this program and handing over the selection
+const HAND_OVER_MS: u32 = 60_000
+/// more than anybody selects; what comes from outside gets a limit
+const MOST_ITEMS: u64 = 1_000_000
+/// the list for the second copy
+const MOST_BYTES: u64 = 134_217_728
+/// what a list of selected things is asked for
+const ITEM_LIST: [u8; 16] = [0x6Du8, 0xA7u8, 0x3Eu8, 0xB6u8, 0x85u8, 0x1Fu8, 0x6Fu8, 0x45u8, 0xA1u8, 0x9Cu8, 0x48u8, 0x15u8, 0x9Eu8, 0xFAu8, 0x85u8, 0x8Bu8]
+
+pub shareable extern service Com {
+    fn begin(reserved: u64, model: u32) -> i32 = "CoInitializeEx"
+    fn end() = "CoUninitialize"
+    fn offer(@ptr class: [u8], object: u64, context: u32, flags: u32, mut cookie: u32) -> i32 = "CoRegisterClassObject"
+    fn withdraw(cookie: u32) -> i32 = "CoRevokeClassObject"
+    fn as_caller() -> i32 = "CoImpersonateClient"
+    fn as_self() -> i32 = "CoRevertToSelf"
+    fn free_medium(medium: u64) = "ReleaseStgMedium"
+    /// calls a method of somebody else's object by its place in the object's table
+    fn call_method(object: u64, place: u64, convention: u32, answer: u16, count: u32, types: u64, values: u64, result: u64) -> i32 = "DispCallFunc"
+    fn format_number(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn size(block: u64) -> u64 = "GlobalSize"
+    fn lock(block: u64) -> u64 = "GlobalLock"
+    fn unlock(block: u64) -> i32 = "GlobalUnlock"
+    fn peek(mut value: u64, from: u64, bytes: u64) = "RtlMoveMemory"
+    fn peek_bytes(@ptr mut to: [u8], from: u64, bytes: u64) = "RtlMoveMemory"
+    fn poke_bytes(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory"
+    fn poke(to: u64, @ptr from: [u64], bytes: u64) = "RtlMoveMemory"
+    fn items(data: u64, @ptr id: [u8], mut list: u64) -> i32 = "SHCreateShellItemArrayFromDataObject"
+    fn length(text: u64) -> i32 = "lstrlenW"
+    fn free_text(text: u64) = "CoTaskMemFree"
+    fn thread() -> u64 = "GetCurrentThread"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn thread_token(thread: u64, access: u32, as_self: i32, mut token: u64) -> i32 = "OpenThreadToken"
+    fn process_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn token_info(token: u64, kind: u32, @ptr mut data: [u8], room: u32, mut used: u32) -> i32 = "GetTokenInformation"
+    /// memmove of nothing: gives back the address of a function
+    fn address2(f: (u64, u64, u64) -> i32, from: u64, n: u64) -> u64 = "memmove"
+    fn address1(f: (u64) -> u32, from: u64, n: u64) -> u64 = "memmove"
+    fn address_create(f: (u64, u64, u64, u64) -> i32, from: u64, n: u64) -> u64 = "memmove"
+    fn address_lock(f: (u64, i32) -> i32, from: u64, n: u64) -> u64 = "memmove"
+    fn address_drop(f: (u64, u64, u32, u64, u64) -> i32, from: u64, n: u64) -> u64 = "memmove"
+    fn address_over(f: (u64, u32, u64, u64) -> i32, from: u64, n: u64) -> u64 = "memmove"
+    fn address_leave(f: (u64) -> i32, from: u64, n: u64) -> u64 = "memmove"
+}
+
+// One block of memory is both objects and everything they know. Offsets in it:
+//   0 the class factory, 8 the drop target (each starts with the address of its table)
+const REFS: u64 = 16
+const STATE: u64 = 24
+const NAMES: u64 = 32
+const NAMES_SIZE: u64 = 40
+const CHOSEN: u64 = 48
+const TABLES: u64 = 64
+/// what a call to somebody else's object needs: what is asked for (FORMATETC), the answer (STGMEDIUM or a
+/// number), the arguments (up to three VARIANTs, their addresses, their types) and the result
+const FORMAT: u64 = 256
+const MEDIUM: u64 = 288
+const ARGUMENTS: u64 = 320
+const ADDRESSES: u64 = 400
+const TYPES: u64 = 424
+const RESULT: u64 = 432
+/// states
+const WAITING: u64 = 0
+const CREATED: u64 = 1
+const RECEIVED: u64 = 2
+const NOBODY: str = "nobody"
+const STRANGER: u64 = 3
+const NO_FILES: u64 = 4
+
+fn put_at(to: u64, value: u64) needs { Com } {
+    let v: [u64; 1] = [value]
+    Com.poke(to, v, 8u64)
+}
+
+fn get_at(from: u64) -> u64 needs { Com } {
+    let v: u64 = 0
+    Com.peek(mut v, from, 8u64)
+    v
+}
+
+/// The block an object lies in.
+fn block_of(this: u64) -> u64 { this & 0xFFFFFFFFFFFFFFF0u64 }
+
+fn same_id(at: u64, id: [u8; 16]) -> bool needs { Com } {
+    let got: [u8; 16] = [0u8; 16]
+    Com.peek_bytes(mut got, at, 16u64)
+    for i in 0..16u64 { if got[i] != id[i] { return false } }
+    true
+}
+
+@c_fn("kz_sel_query")
+fn sel_query(this: u64, id: u64, out: u64) -> i32 needs { Com } {
+    if out == 0 || id == 0 { return -2147467261i32 }
+    let mine = if (this & 8u64) == 0 { same_id(id, CLASS_FACTORY) } else { same_id(id, DROP_TARGET) }
+    if !mine && !same_id(id, UNKNOWN) {
+        put_at(out, 0u64)
+        return -2147467262i32
+    }
+    put_at(out, this)
+    let _ = sel_add(this)
+    0i32
+}
+
+@c_fn("kz_sel_add")
+fn sel_add(this: u64) -> u32 needs { Com } {
+    // the factory lives as long as the program; only the drop target is counted
+    if (this & 8u64) == 0 { return 2u32 }
+    let at = block_of(this) + REFS
+    let n = get_at(at) + 1
+    put_at(at, n)
+    n.to_u32()
+}
+
+@c_fn("kz_sel_release")
+fn sel_release(this: u64) -> u32 needs { Com, Look } {
+    if (this & 8u64) == 0 { return 1u32 }
+    let at = block_of(this) + REFS
+    let n = get_at(at)
+    if n == 0 { return 0u32 }
+    put_at(at, n - 1)
+    // the last one lets go: the caller is finished with us
+    if n == 1 { Look.post_quit(0i32) }
+    (n - 1).to_u32()
+}
+
+@c_fn("kz_sel_create")
+fn sel_create(this: u64, outer: u64, id: u64, out: u64) -> i32 needs { Com } {
+    if out == 0 || id == 0 { return -2147467261i32 }
+    put_at(out, 0u64)
+    if outer != 0 { return -2147221232i32 }
+    let block = block_of(this)
+    if get_at(block + STATE) == WAITING { put_at(block + STATE, CREATED) }
+    sel_query(block + 8, id, out)
+}
+
+@c_fn("kz_sel_lock")
+fn sel_lock(_this: u64, _on: i32) -> i32 needs { Com } { 0i32 }
+
+/// Only "copy" is ever offered or answered, so nobody takes this for a move and deletes the originals.
+fn only_copy(effect: u64) needs { Com } {
+    if effect == 0 { return }
+    let v: [u64; 1] = [1u64]
+    Com.poke(effect, v, 4u64)
+}
+
+@c_fn("kz_sel_enter")
+fn sel_enter(_this: u64, _data: u64, _keys: u32, _point: u64, effect: u64) -> i32 needs { Com } {
+    only_copy(effect)
+    0i32
+}
+
+@c_fn("kz_sel_over")
+fn sel_over(_this: u64, _keys: u32, _point: u64, effect: u64) -> i32 needs { Com } {
+    only_copy(effect)
+    0i32
+}
+
+@c_fn("kz_sel_leave")
+fn sel_leave(_this: u64) -> i32 needs { Com } { 0i32 }
+
+/// Who a token belongs to: session number and user, or nothing.
+fn owner_of(token: u64) -> Vec<u8> needs { Com } {
+    let out: Vec<u8> = []
+    let data: [u8; 256] = [0u8; 256]
+    let used = 0u32
+    // 12: the session
+    if Com.token_info(token, 12u32, mut data, 256u32, mut used) == 0i32 { return [] }
+    out.push_bytes(data[0..4])
+    // 1: the user; the account number itself lies behind an address and a flag word
+    if Com.token_info(token, 1u32, mut data, 256u32, mut used) == 0i32 { return [] }
+    let n = used.to_u64()
+    if n <= 16 || n > 256 { return [] }
+    out.push_bytes(data[16..n])
+    out
+}
+
+/// True when the program that is calling right now runs as the same user in the same session.
+fn caller_is_us() -> bool needs { Com, Kernel } {
+    // our own side first: it also loads the DLL for these questions, which cannot be done with the caller's rights
+    let ours: u64 = 0
+    if Com.process_token(Com.process(), 8u32, mut ours) == 0i32 { return false }
+    let us = owner_of(ours)
+    close_file(ours)
+    if Com.as_caller() < 0i32 { return false }
+    let theirs: u64 = 0
+    let opened = Com.thread_token(Com.thread(), 8u32, 1i32, mut theirs)
+    let _ = Com.as_self()
+    if opened == 0i32 { return false }
+    let them = owner_of(theirs)
+    close_file(theirs)
+    if us.len() == 0 || us.len() != them.len() { return false }
+    for i in 0..us.len() { if us[i] != them[i] { return false } }
+    true
+}
+
+/// Calls method number `n` of an object of the Windows shell. True when it says that it worked.
+fn ask(block: u64, object: u64, n: u64, args: [u64]) -> bool needs { Com } {
+    let types: u64 = 0
+    for i in 0..args.len() {
+        // 21: a whole 64 bit number; addresses and smaller numbers travel the same way
+        put_at(block + ARGUMENTS + i * 24, 21u64)
+        put_at(block + ARGUMENTS + i * 24 + 8, args[i])
+        put_at(block + ADDRESSES + i * 8, block + ARGUMENTS + i * 24)
+        types = types | (21u64 << (i * 16))
+    }
+    put_at(block + TYPES, types)
+    for i in 0..3u64 { put_at(block + RESULT + i * 8, 0u64) }
+    // 4: the usual calling convention; 3: the answer is a 32 bit number, 0 when all is well
+    if Com.call_method(object, n * 8, 4u32, 3u16, args.len().to_u32(), block + TYPES, block + ADDRESSES, block + RESULT) != 0i32 { return false }
+    (get_at(block + RESULT + 8) & 0xFFFFFFFFu64) == 0
+}
+
+/// How many items were selected, files or not, as the selection itself says it.
+fn count_of(block: u64, data: u64) -> u64 needs { Com, Kernel } {
+    let name = wide("Shell IDList Array")
+    put_at(block + FORMAT, Com.format_number(name.view_of()).to_u64())
+    put_at(block + FORMAT + 8, 0u64)
+    // the content, all of it, in global memory
+    put_at(block + FORMAT + 16, 0xFFFFFFFF00000001u64)
+    put_at(block + FORMAT + 24, 1u64)
+    for i in 0..3u64 { put_at(block + MEDIUM + i * 8, 0u64) }
+    let args: [u64; 2] = [block + FORMAT, block + MEDIUM]
+    if !ask(block, data, 3u64, args) { return 0 }
+    let n: u64 = 0
+    let list = get_at(block + MEDIUM + 8)
+    if (get_at(block + MEDIUM) & 0xFFFFFFFFu64) == 1 && list != 0 {
+        let at = Com.lock(list)
+        if at != 0 && Com.size(list) >= 8 { n = get_at(at) & 0xFFFFFFFFu64 }
+        let _ = Com.unlock(list)
+    }
+    Com.free_medium(block + MEDIUM)
+    n
+}
+
+/// The full names of the items, "?" for one that is not a file or folder on a drive. An empty list when
+/// anything about it is odd.
+fn names_of_items(block: u64, list: u64) -> Vec<str> needs { Com, Kernel } {
+    let out: Vec<str> = []
+    put_at(block + MEDIUM, 0u64)
+    let how_many: [u64; 1] = [block + MEDIUM]
+    if !ask(block, list, 7u64, how_many) { return [] }
+    let n = get_at(block + MEDIUM) & 0xFFFFFFFFu64
+    if n > MOST_ITEMS { return [] }
+    for i in 0..n {
+        put_at(block + MEDIUM, 0u64)
+        let which: [u64; 2] = [i, block + MEDIUM]
+        if !ask(block, list, 8u64, which) { return [] }
+        let item = get_at(block + MEDIUM)
+        if item == 0 { return [] }
+        put_at(block + MEDIUM, 0u64)
+        // the name in the file system, of any length
+        let name: [u64; 2] = [0x80058000u64, block + MEDIUM]
+        let text: str = "?"
+        if ask(block, item, 5u64, name) && get_at(block + MEDIUM) != 0 {
+            let at = get_at(block + MEDIUM)
+            let raw: Vec<u8> = []
+            let bytes = Com.length(at).to_u64() * 2
+            for _ in 0..bytes { raw.push(0u8) }
+            Com.peek_bytes(mut raw.view_of_mut(), at, bytes)
+            Com.free_text(at)
+            let units: Vec<u16> = []
+            for k in 0..bytes / 2 { units.push(rd(raw, k * 2, 2).to_u16()) }
+            text = from_wide(units.view_of())
+        }
+        let nothing: [u64; 0] = []
+        let _ = ask(block, item, 2u64, nothing)
+        out.push(text)
+    }
+    out
+}
+
+@c_fn("kz_sel_drop")
+fn sel_drop(this: u64, data: u64, _keys: u32, _point: u64, effect: u64) -> i32 needs { Com, Kernel } {
+    only_copy(effect)
+    let block = block_of(this)
+    // one selection for one start, whatever the caller does
+    if get_at(block + STATE) >= RECEIVED { return -2147418113i32 }
+    if !caller_is_us() {
+        put_at(block + STATE, STRANGER)
+        return -2147024891i32
+    }
+    put_at(block + STATE, NO_FILES)
+    if data == 0 { return -2147024809i32 }
+    put_at(block + CHOSEN, count_of(block, data))
+    // the names are read here and nowhere later: the list asks the caller for them, and the caller only
+    // answers for sure while it waits for this call
+    let list: u64 = 0
+    if Com.items(data, ITEM_LIST, mut list) == 0i32 && list != 0 {
+        let feed = as_feed(names_of_items(block, list))
+        let nothing: [u64; 0] = []
+        let _ = ask(block, list, 2u64, nothing)
+        let kept = Com.alloc(0u32, feed.len() + 1)
+        if kept != 0 {
+            Com.poke_bytes(kept, feed.view_of(), feed.len())
+            put_at(block + NAMES, kept)
+            put_at(block + NAMES_SIZE, feed.len())
+            put_at(block + STATE, RECEIVED)
+        }
+    }
+    0i32
+}
+
+/// `X:\...` or `\\server\share...` (also with `\\?\` in front), nothing relative and no device. No part may end
+/// with a dot or a space: Windows drops those, and another file would be packed than the one selected.
+pub fn full_name(path: str) -> bool {
+    let p = without_prefix(path)
+    let b: [u8] = p
+    for i in 0..b.len() {
+        if b[i] < 32u8 || b[i] == '/' { return false }
+        if (b[i] == '.' || b[i] == ' ') && (i + 1 == b.len() || b[i + 1] == '\\') { return false }
+    }
+    if b.len() >= 3 && b[1] == ':' && b[2] == '\\' {
+        return (b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= 'a' && b[0] <= 'z')
+    }
+    b.len() > 4 && b[0] == '\\' && b[1] == '\\' && b[2] != '?' && b[2] != '.' && b[2] != '\\'
+}
+
+/// Names as they travel to the second copy: each one ends with a zero byte.
+pub fn as_feed(names: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in names {
+        out.push_bytes(n)
+        out.push(0u8)
+    }
+    out
+}
+
+/// The other way round. `.None` when it is not exactly `count` whole names.
+pub fn from_feed(d: [u8], count: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..d.len() {
+        if d[i] != 0u8 { continue }
+        if i == start { return .None }
+        out.push(std.text.from_utf8_lossy(d[start..i]))
+        start = i + 1
+    }
+    if start != d.len() || out.len() != count { return .None }
+    .Some(out)
+}
+
+/// The names the menu program sends to its second copy.
+pub fn read_feed(count: u64) -> Option<Vec<str>> needs { std.sys.Stdio } {
+    let all: Vec<u8> = []
+    let piece = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        piece.clear()
+        let n: u64 = try { std.sys.Stdio.read_in(mut piece)? } catch { std.sys.IoError { .. } => { return .None } }
+        if n == 0 { break }
+        if all.len() > MOST_BYTES { return .None }
+        all.push_bytes(piece.view_of())
+    }
+    from_feed(all.view_of(), count)
+}
+
+/// Both objects in one block.
+fn make_objects() -> u64 needs { Com, Gui, Look, Kernel } {
+    // 0x40: fixed in place, all zero; Windows aligns it to 16 bytes
+    let block = Com.alloc(0x40u32, 1024u64)
+    if block == 0 || block % 16 != 0 { return 0 }
+    let shared: Vec<u64> = [Com.address2(sel_query, 0u64, 0u64), Com.address1(sel_add, 0u64, 0u64), Com.address1(sel_release, 0u64, 0u64)]
+    let factory = block + TABLES
+    let target = factory + 5 * 8
+    for i in 0..3u64 {
+        put_at(factory + i * 8, shared[i])
+        put_at(target + i * 8, shared[i])
+    }
+    put_at(factory + 24, Com.address_create(sel_create, 0u64, 0u64))
+    put_at(factory + 32, Com.address_lock(sel_lock, 0u64, 0u64))
+    put_at(target + 24, Com.address_drop(sel_enter, 0u64, 0u64))
+    put_at(target + 32, Com.address_over(sel_over, 0u64, 0u64))
+    put_at(target + 40, Com.address_leave(sel_leave, 0u64, 0u64))
+    put_at(target + 48, Com.address_drop(sel_drop, 0u64, 0u64))
+    put_at(block, factory)
+    put_at(block + 8, target)
+    block
+}
+
+/// Waits for the selection. The names, or an empty list and what to tell the person.
+fn receive() -> (Vec<str>, str) needs { Com, Gui, Look, Kernel } {
+    let block = make_objects()
+    if block == 0 { return ([], "Kitsune Zip could not get ready for the selection. Nothing was packed.") }
+    // everything arrives in this one thread, through its message loop
+    if Com.begin(0u64, 2u32) < 0i32 { return ([], "Windows did not let Kitsune Zip take the selection. Nothing was packed.") }
+    let cookie = 0u32
+    // 4: a program of its own; 0: for one caller only, the next selection starts the program again
+    let offered = Com.offer(CLASS_ID, block, 4u32, 0u32, mut cookie)
+    if offered < 0i32 {
+        Com.end()
+        return ([], "Windows did not let Kitsune Zip take the selection. Nothing was packed.")
+    }
+    let timer = Look.set_timer(0u64, 0u64, HAND_OVER_MS, 0u64)
+    let hurry = false
+    let message: [u8; 48] = [0u8; 48]
+    while Look.get_message(mut message, 0u64, 0u32, 0u32) > 0i32 {
+        // WM_TIMER: whoever started us is not coming, or does not let go
+        if rd(message, 8, 4) == 0x0113 && rd(message, 0, 8) == 0 { break }
+        let _ = Gui.dispatch(message)
+        // the selection is here: the caller gets a moment to let go, the work does not wait for it
+        if !hurry && get_at(block + STATE) >= RECEIVED {
+            hurry = true
+            let _ = Look.kill_timer(0u64, timer)
+            timer = Look.set_timer(0u64, 0u64, 500u32, 0u64)
+        }
+    }
+    let _ = Look.kill_timer(0u64, timer)
+    let _ = Com.withdraw(cookie)
+    let state = get_at(block + STATE)
+    Com.end()
+    if state == STRANGER { return ([], "Another user's program tried to hand over files. Nothing was packed.") }
+    if state == NO_FILES { return ([], "The selection holds no ordinary files or folders. Nothing was packed.") }
+    // nobody ever came: Explorer itself reports a start that failed
+    if state == WAITING { return ([], NOBODY) }
+    if state != RECEIVED { return ([], "Windows started Kitsune Zip but did not say what was selected. Nothing was packed. Please try again.") }
+    let raw: Vec<u8> = []
+    let n = get_at(block + NAMES_SIZE)
+    for _ in 0..n { raw.push(0u8) }
+    Com.peek_bytes(mut raw.view_of_mut(), get_at(block + NAMES), n)
+    let chosen = get_at(block + CHOSEN)
+    checked_selection(from_feed(raw.view_of(), chosen) ?? [], chosen)
+}
+
+/// Nothing is packed unless every selected item has arrived as an ordinary file or folder.
+pub fn checked_selection(names: Vec<str>, chosen: u64) -> (Vec<str>, str) {
+    if names.len() == 0 { return ([], "The names of the selected items did not arrive whole. Nothing was packed.") }
+    if names.len() != chosen {
+        return ([], "$chosen items are selected, but Windows gave the names of ${names.len()}. Nothing was packed. Please try again.")
+    }
+    let seen: std.Set<str> = std.Set.new()
+    let out: Vec<str> = []
+    let odd: u64 = 0
+    for n in names { if n == "?" { odd += 1 } }
+    if odd > 0 { return ([], "Not everything you selected is an ordinary file or folder on a drive ($odd of $chosen), but for example on a phone, inside a zip, or a part of Windows. Nothing was packed.") }
+    for n in names {
+        if !full_name(n) { return ([], "This selected item cannot be packed (it is not an ordinary file or folder, or a name in its path ends with a dot or a space):\n$n\nNothing was packed.") }
+        // the same item twice (possible in search results and libraries) goes in once
+        if seen.insert(n.clone()) { out.push(n.clone()) }
+    }
+    (out, "")
+}
+
+/// Windows started this program for a click on the menu entry.
+pub fn serve_menu() -> u8 needs { std.sys.Env, std.sys.Fs, Com, Gui, Look, Kernel } {
+    let (names, why) = receive()
+    if why == NOBODY { return 1u8 }
+    if why != "" {
+        let _ = say_box(0u64, why, 0x40000u32)
+        return 1u8
+    }
+    let args: Vec<str> = ["--window", "pack-here", "--names", "${names.len()}"]
+    menu_job(args, false, as_feed(names))
+}

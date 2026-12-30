@@ -800,6 +800,13 @@ fn add_source(source: str, keep_name: bool, mut items: Vec<Item>, mut tally: Tal
     }
 }
 
+/// Two chosen items (from different folders) would be one and the same name in the zip.
+fn same_name(items: Vec<Item>, i: u64) -> str needs { Kernel } {
+    let other: str = ""
+    for k in 0..i { if key_of(items[k].name) == key_of(items[i].name) { other = items[k].full.clone() } }
+    "two of the chosen items have the same name, and a zip can hold it only once: $other and ${items[i].full}. Nothing was packed; rename one of them, or pack them separately"
+}
+
 /// An empty `out_arg` means: choose the name beside the sources.
 pub fn pack(out_arg: str, source_args: Vec<str>, o: Opts) -> u8
 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Kernel, Gui } {
@@ -839,7 +846,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signa
         let total: u64 = 0
         let names: Vec<str> = []
         for i in 0..items.len() {
-            if !taken.insert(key_of(items[i].name)) { fail Bad { why: "two of the chosen items have the same name: ${items[i].name}" } }
+            if !taken.insert(key_of(items[i].name)) { fail Bad { why: same_name(items, i) } }
             total += items[i].size
             names.push(items[i].name.clone())
         }
@@ -848,6 +855,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signa
         let m = Meter.new(o.quiet || o.boxes, o.fail_at)
         m.stop_event = o.stop_event
         m.window = o.window
+        m.from_menu = o.names > 0
         m.verify = o.verify
         let report = scope {
             let watcher = fork { watch(m, names) }
