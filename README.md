@@ -2,15 +2,36 @@
 
 # Kitsune Zip
 
-A small zip program for Windows. It packs files and folders into ordinary `.zip` files, unpacks them, checks them for damage, and
+A very fast, very light zip program for Windows. It packs files and folders into ordinary `.zip` files, unpacks them, checks them for damage, and
 lets you look inside before you unpack. It is written in [Blood](https://github.com/anomalyco/blood), and a fox in a zip
 bag shows how far it is.
 
 **Fresh out of the workshop.** We tested it hard: thousands of damaged and hostile zips, files over 4 GB, and every new zip
 is read back before it counts as done. Still, as with any new program, keep a backup of what matters to you.
 
+## Fast and light
+
+**5,000 small files, unpacked in 0.8 seconds. Windows Explorer needed 40.** (Windows Defender on.)
+
+Seconds to pack / unpack, median of 2 to 5 runs on one PC, smaller is better (Defender off for this table):
+
+| Test files | Kitsune Zip | 7-Zip (default) | Windows Explorer |
+|---|---:|---:|---:|
+| 5,000 small files, 91 MB | 0.69 / 0.70 | 1.15 / 3.47 | 5.66 / 26.0 |
+| Mixed folder, 616 MB | 1.60 / 0.36 | 5.18 / 3.26 | 20.7 / 9.27 |
+| Already compressed files, 502 MB | 0.87 / 0.16 | 2.21 / 0.59 | 14.8 / 4.63 |
+| One big file, 4,400 MB | 12.2 / 7.13 | 271 / 15.5 | 166 / 33.1 |
+
+Faster than Windows Explorer and than 7-Zip with its default settings in every one of these tests.
+
+- **Little memory:** at most 65 MB in use while packing and 26 MB while unpacking in these tests. 7-Zip took up to 302 MB for packing, but a little less than we do for most unpacking (16 to 17 MB).
+- **Small:** a 2 MB download, nothing to install, and nothing keeps running when it is done.
+
+How we measured, and where 7-Zip does better: [docs/SPEED.md](docs/SPEED.md).
+
 ## What it does
 
+- **Fast:** it works on several files or pieces at once, and still checks every byte. The numbers are above.
 - **Right-click menu:** Pack (one or many files and folders into one zip), Unpack, Look inside and Check for damage. It is off until you switch it on, and it can be removed completely.
 - **Look inside:** walk through the folders, sort, type to filter, unpack all or only what you select. Nothing is unpacked until you ask.
 - **Careful with your files:** it never writes over an existing zip or into a folder with something in it. A new zip gets
@@ -70,15 +91,6 @@ If you would rather not trust a program from strangers, build it yourself (below
 - After unpacking, files are not forced to disk one by one: after a power cut right then, unpack again.
 - **7-Zip is better** at small sizes (its zips are a little smaller, its own `.7z` format clearly smaller), knows many
   more formats and passwords, and has years of use behind it.
-
-Seconds to pack / unpack, median of 2 to 5 runs on one PC, smaller is better:
-
-| Test files | Kitsune Zip | 7-Zip (default) | Windows Explorer |
-|---|---:|---:|---:|
-| 5,000 small files, 91 MB | 0.69 / 0.70 | 1.15 / 3.47 | 5.66 / 26.0 |
-| Mixed folder, 616 MB | 1.60 / 0.36 | 5.18 / 3.26 | 20.7 / 9.27 |
-| Already compressed files, 502 MB | 0.87 / 0.16 | 2.21 / 0.59 | 14.8 / 4.63 |
-| One big file, 4,400 MB | 12.2 / 7.13 | 271 / 15.5 | 166 / 33.1 |
 
 Our zips came out up to about 1 % larger than 7-Zip's. 7-Zip can also be told to be fast (`-mx=1`): then it packs the small files in
 0.75 s and the mixed folder in 1.85 s. Measured with version 0.9.1 on an older 6-core PC with Windows Defender's live protection

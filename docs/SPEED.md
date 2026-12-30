@@ -12,7 +12,7 @@ Kitsune Zip 0.9.1, 7-Zip 26.02 with default settings (.zip) and the zip that is 
 Against the zip in Windows Explorer, Kitsune Zip was faster in all of these tests when packing and was faster in all of these tests when unpacking.
 Against 7-Zip with default settings, Kitsune Zip was faster in all of these tests when packing and was faster in all of these tests when unpacking.
 It uses several processor cores at once. Counted in processor seconds it did not need more work than 7-Zip in these tests.
-While packing the mixed folder it had at most 64 MB of memory in use (7-Zip 256 MB, Explorer zip 52 MB). It needed more memory than 7-Zip when packing: one big file 50 MB against 30 MB.
+While packing the mixed folder it had at most 64 MB of memory in use (7-Zip 256 MB, Explorer zip 52 MB). It needed more memory than 7-Zip when packing: one big file 50 MB against 30 MB. While unpacking it had at most 26 MB in use (7-Zip 17 MB, Explorer 47 MB).
 7-Zip can also be told to be fast (-mx=1). Then packing the mixed folder took it 1.85 s and the many small files 0.75 s; Kitsune Zip took 1.60 s and 0.69 s. The zips of that setting were 362.6 MB and 21.6 MB.
 Its packing times include forcing the new zip to the disk and reading all of it back as a check.
 
