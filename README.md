@@ -81,7 +81,7 @@ Seconds to pack / unpack, median of 2 to 5 runs on one PC, smaller is better:
 
 Our zips came out up to about 1 % larger than 7-Zip's. 7-Zip can also be told to be fast (`-mx=1`): then it packs the small files in
 0.75 s and the mixed folder in 1.85 s. Measured with version 0.9.1 on an older 6-core PC with Windows Defender's live protection
-off; with it on, and on your PC, the numbers will differ. All details and what 7-Zip does better: [docs/SPEED.md](docs/SPEED.md).
+off. With it on, unpacking the small files took us 0.8 s and Windows Explorer 40 s; on your PC the numbers will differ. All details and what 7-Zip does better: [docs/SPEED.md](docs/SPEED.md).
 
 ## Build it yourself
 

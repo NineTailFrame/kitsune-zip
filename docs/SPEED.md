@@ -18,6 +18,8 @@ Its packing times include forcing the new zip to the disk and reading all of it 
 
 **7-Zip is better at:** smaller zips (mixed folder: ours is 1.1 % larger); much smaller archives in its own .7z format (mixed folder: 285.8 MB, our zip 355.0 MB); many more formats, passwords and settings; and it has been tested by very many people for decades. Kitsune Zip is new and only does plain .zip.
 
+**With Windows Defender on** (measured later the same day with version 0.9.2, same PC, median of 3 runs, only this one test): unpacking the 5,000 small files took Kitsune Zip 0.8 s and Windows Explorer 40.1 s. 7-Zip was not measured that way.
+
 Measured with version 0.9.1. Version 0.9.2 makes the same zips byte for byte; what it adds is opening the zips Windows makes of very big files (method Deflate64).
 
 Measured on one PC (Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz, 32 GB memory, NVMe disk, Microsoft Windows 11 Home 26H2, Defender real-time protection off). Yours will give other numbers.
