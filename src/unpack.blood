@@ -1,0 +1,1078 @@
+/// Reading archives: everything is checked before anything is created; files are built in a
+/// temporary folder that gets the real name only when all of them are right.
+namespace packer
+
+const CD_LIMIT: u64 = 268_435_456
+/// the entry that stands for the packed folder itself; nothing is made for it
+pub const ROOT: str = "./"
+const SMALL: u64 = 4_194_304
+const STEP: u64 = 262_144
+const CHANGED: str = "the archive changed since this window opened it. Close the window and open it again. Nothing was written."
+const FOLDER_BYTES: u64 = 64_000_000
+
+pub struct Entry {
+    name: str
+    is_dir: bool
+    method: u64
+    flags: u64
+    crc: u32
+    csize: u64
+    usize_: u64
+    lho: u64
+    data: u64
+    mtime: i64
+    raw_name: Vec<u8>
+    /// nothing in the zip says how the letters of the name are stored: they are a guess
+    guessed: bool
+    /// why the name cannot be unpacked (only in a listing; unpacking refuses it)
+    why: str
+}
+
+fn bad<T>(why: str) -> T fails { Bad } {
+    fail Bad { why: why.clone() }
+}
+
+fn read_exact(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let d = read_range(fd, at, len)?
+    if d.len() != len { fail Bad { why: "archive is cut short" } }
+    d
+}
+
+struct Dir {
+    at: u64
+    len: u64
+    count: u64
+    comment: str
+}
+
+fn find_end(fd: std.os.Fd, size: u64) -> Dir needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if size < 22 { fail Bad { why: "not a zip (too small)" } }
+    let n = std.num.min(size, 65557u64)
+    let tail = read_exact(fd, size - n, n)?
+    let t: [u8] = tail.view_of()
+    let i = n - 22
+    while true {
+        if rd(t, i, 4) == SIG_END && i + 22 + rd(t, i + 20, 2) == n { break }
+        if i == 0 { fail Bad { why: "end record not found (cut short or not a zip)" } }
+        i -= 1
+    }
+    let end_at = size - n + i
+    if rd(t, i + 4, 2) != 0 || rd(t, i + 6, 2) != 0 { fail Bad { why: "split archives are not supported" } }
+    let count = rd(t, i + 10, 2)
+    let len = rd(t, i + 12, 4)
+    let at = rd(t, i + 16, 4)
+    let cd_end = end_at
+    if end_at >= 20 {
+        let loc = read_exact(fd, end_at - 20, 20)?
+        if rd(loc.view_of(), 0, 4) == SIG_LOC64 {
+            let z_at = rd(loc.view_of(), 8, 8)
+            if z_at >= size || end_at - 20 < 56 || z_at > end_at - 20 - 56 { fail Bad { why: "bad zip64 locator" } }
+            let z = read_exact(fd, z_at, 56)?
+            let zv: [u8] = z.view_of()
+            if rd(zv, 0, 4) != SIG_END64 { fail Bad { why: "bad zip64 end record" } }
+            // a value the ordinary record can hold must be the same, or two programs see two archives
+            let (n64, len64, at64) = (rd(zv, 32, 8), rd(zv, 40, 8), rd(zv, 48, 8))
+            if (count != MAX16 && count != n64) || (len != MAX32 && len != len64) || (at != MAX32 && at != at64) {
+                fail Bad { why: "the zip64 end record disagrees with the end record" }
+            }
+            count = n64
+            len = len64
+            at = at64
+            cd_end = z_at
+        }
+    }
+    if len > CD_LIMIT { fail Bad { why: "central directory over 256 MB" } }
+    if at > cd_end || len != cd_end - at { fail Bad { why: "central directory does not sit where the end record says" } }
+    if count > len / 46 { fail Bad { why: "entry count is a lie" } }
+    let comment = std.text.from_utf8_lossy(t[i + 22..n])
+    Dir { at: at, len: len, count: count, comment: comment }
+}
+
+/// At most about 200 bytes of a name, for a message.
+pub fn shortened(name: str) -> str {
+    let b: [u8] = name
+    if b.len() <= 200 { return name.clone() }
+    let cut: u64 = 200
+    while cut > 0 && (b[cut] & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${std.text.from_utf8_lossy(b[0..cut])}..."
+}
+
+fn signed32(v: u64) -> i64 {
+    if v >= 0x80000000 { v.to_i64() - 0x100000000 } else { v.to_i64() }
+}
+
+fn all_ascii(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] >= 128u8 { return false }
+    }
+    true
+}
+
+fn valid_utf8(b: [u8]) -> bool {
+    let _text = std.text.from_utf8_slice(b) catch { _ => return false }
+    true
+}
+
+/// The name in the Unicode field some programs add (7-Zip, Info-ZIP). It counts only when it was
+/// made for exactly this name: the field holds a CRC-32 of the plain one.
+fn unicode_name(raw: [u8], extra: [u8]) -> Option<Vec<u8>> {
+    let q: u64 = 0
+    while q + 4 <= extra.len() {
+        let n = rd(extra, q + 2, 2)
+        if q + 4 + n > extra.len() { return .None }
+        if rd(extra, q, 2) == 0x7075 && n > 5 && extra[q + 4] == 1u8 && rd(extra, q + 5, 4) == std.hash.crc32(raw).to_u64() && valid_utf8(extra[q + 9..q + 4 + n]) {
+            return .Some(extra[q + 9..q + 4 + n].to_vec())
+        }
+        q += 4 + n
+    }
+    .None
+}
+
+/// How the bytes of a name become letters, and whether that is a guess. In this order: marked as
+/// UTF-8 or plain ASCII; the Unicode field; UTF-8 when every unmarked name of the archive is valid
+/// UTF-8 (`all_utf8`: Mac and Linux programs often forget the mark); this PC's old page. The last two
+/// are guesses: ordinary words of an old page (Czech "soutěž") are valid UTF-8 by chance.
+/// `.None`: the letters cannot be known.
+pub fn letters_of(raw: [u8], extra: [u8], marked: bool, page: u32, all_utf8: bool) -> Option<(Vec<u8>, bool)> needs { Kernel } {
+    if marked { return if valid_utf8(raw) { .Some((raw.to_vec(), false)) } else { .None } }
+    if unicode_name(raw, extra) is .Some(better) { return .Some((better, false)) }
+    if all_ascii(raw) { return .Some((raw.to_vec(), false)) }
+    if all_utf8 && valid_utf8(raw) { return .Some((raw.to_vec(), true)) }
+    if from_page(page, raw) is .Some(text) {
+        let b: [u8] = text
+        return .Some((b.to_vec(), true))
+    }
+    .None
+}
+
+/// True when every unmarked name of the table of contents is valid UTF-8. A damaged table ends the
+/// look; the caller finds the damage itself.
+fn unmarked_utf8(d: [u8], count: u64) -> bool {
+    let p: u64 = 0
+    for _ in 0..count {
+        if p + 46 > d.len() { return true }
+        let n = rd(d, p + 28, 2)
+        if p + 46 + n > d.len() { return true }
+        if (rd(d, p + 8, 2) & 0x0800) == 0 && !valid_utf8(d[p + 46..p + 46 + n]) { return false }
+        p += 46 + n + rd(d, p + 30, 2) + rd(d, p + 32, 2)
+    }
+    true
+}
+
+/// In the note below; the list window looks for it.
+pub const GUESSED: str = "were guessed and may be wrong"
+
+/// One line about names whose letters are a guess; "" when there are none.
+pub fn letters_note(entries: Vec<Entry>) -> str {
+    let n: u64 = 0
+    for i in 0..entries.len() { if entries[i].guessed { n += 1 } }
+    if n == 0 { return "" }
+    "note: the letters in $n name(s) $GUESSED, because the zip does not say how they are stored. Please look at these names. This is only about the names, not about the contents."
+}
+
+/// An entry this program cannot unpack although its name is fine.
+pub fn refused_kind(why: str) -> bool {
+    std.text.starts_with(why, "encrypted") || std.text.starts_with(why, "unsupported")
+}
+
+/// Also returns a mark of the archive's table of contents; with `expect` not empty the archive
+/// must still have that mark.
+fn read_central(fd: std.os.Fd, size: u64, lenient: bool, expect: str) -> (Vec<Entry>, str, u64, str) needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    let dir = find_end(fd, size)?
+    let cd = read_exact(fd, dir.at, dir.len)?
+    let d: [u8] = cd.view_of()
+    let note: [u8] = dir.comment
+    let mark = "$size-${dir.count}-${std.hash.crc32(d)}-${std.hash.crc32(note)}"
+    if expect != "" && mark != expect { fail Bad { why: CHANGED } }
+    let out: Vec<Entry> = []
+    let p: u64 = 0
+    // Windows tar packs "." as a first entry "./" and puts "./" in front of every other name
+    let dotted = false
+    let page = oem_page()
+    let all_utf8 = unmarked_utf8(d, dir.count)
+    for index in 0..dir.count {
+        if p + 46 > d.len() || rd(d, p, 4) != SIG_CENTRAL { fail Bad { why: "central directory is damaged" } }
+        let flags = rd(d, p + 8, 2)
+        let host = d[p + 5]
+        let method = rd(d, p + 10, 2)
+        let time = rd(d, p + 12, 2)
+        let date = rd(d, p + 14, 2)
+        let crc = rd(d, p + 16, 4).to_u32()
+        let csize = rd(d, p + 20, 4)
+        let usize_ = rd(d, p + 24, 4)
+        let nlen = rd(d, p + 28, 2)
+        let elen = rd(d, p + 30, 2)
+        let clen = rd(d, p + 32, 2)
+        let disk = rd(d, p + 34, 2)
+        let lho = rd(d, p + 42, 4)
+        if p + 46 + nlen + elen + clen > d.len() { fail Bad { why: "central directory is damaged" } }
+        let raw_name: [u8] = d[p + 46..p + 46 + nlen]
+        let x: [u8] = d[p + 46 + nlen..p + 46 + nlen + elen]
+        let ntfs: Option<i64> = .None
+        let unix: Option<i64> = .None
+        let q: u64 = 0
+        while q + 4 <= x.len() {
+            let id = rd(x, q, 2)
+            let n = rd(x, q + 2, 2)
+            if q + 4 + n > x.len() { break }
+            let body: [u8] = x[q + 4..q + 4 + n]
+            if id == 1 {
+                let k: u64 = 0
+                if usize_ == MAX32 && k + 8 <= n { usize_ = rd(body, k, 8); k += 8 }
+                if csize == MAX32 && k + 8 <= n { csize = rd(body, k, 8); k += 8 }
+                if lho == MAX32 && k + 8 <= n { lho = rd(body, k, 8); k += 8 }
+            } else if id == 0x5455 && n >= 5 && (body[0] & 1u8) != 0u8 {
+                unix = .Some(signed32(rd(body, 1, 4)) * 1_000_000_000)
+            } else if id == 0x000a && n >= 32 && rd(body, 4, 2) == 1 {
+                let ft = rd(body, 8, 8)
+                if ft > 30000000000000000 && ft < 200000000000000000 {
+                    ntfs = .Some((ft.to_i64() - 116444736000000000) * 100)
+                }
+            }
+            q += 4 + n
+        }
+        let marked = (flags & 0x0800) != 0
+        let guessed = false
+        let unreadable = false
+        let name_bytes: Vec<u8> = []
+        if letters_of(raw_name, x, marked, page, all_utf8) is .Some(found) {
+            let (bytes, guess) = found
+            name_bytes = bytes
+            guessed = guess
+        } else {
+            if marked { fail Bad { why: "entry name is not valid UTF-8" } }
+            // never unpacked under this name, only shown
+            unreadable = true
+            let shown = std.text.from_utf8_lossy(raw_name)
+            let b: [u8] = shown
+            name_bytes = b.to_vec()
+        }
+        // Windows PowerShell 5 writes '\\' between folders; every check below sees the '/' form
+        if host == 0u8 || host == 10u8 || host == 11u8 {
+            for i in 0..name_bytes.len() { if name_bytes[i] == '\\' { name_bytes[i] = '/' } }
+        }
+        let name: str = std.text.from_utf8_slice(name_bytes.view_of()) catch { _ => bad("entry name is not valid UTF-8")? }
+        if index == 0 && name == ROOT && std.text.from_utf8_lossy(raw_name) == ROOT { dotted = true }
+        let root = dotted && index == 0
+        // exactly one "./" goes; what is left must pass every rule like any other name
+        if dotted && !root && raw_name.len() > 2 && raw_name[0] == '.' && raw_name[1] == '/' && std.text.starts_with(name, ROOT) {
+            let b: [u8] = name
+            name = std.text.from_utf8_lossy(b[2..b.len()])
+        }
+        let why: str = if root { "" } else if unreadable { "its letters cannot be read" } else { check_name(name) }
+        if why != "" && !lenient { fail Bad { why: "unsafe entry name ($why): ${shortened(name)}" } }
+        if disk != 0 { fail Bad { why: "split archives are not supported" } }
+        if (flags & 0x2061) != 0 {
+            if !lenient { fail Bad { why: "encrypted or patched entry: ${shortened(name)}" } }
+            if why == "" { why = "encrypted or patched" }
+        }
+        if method != 0 && method != 8 {
+            if !lenient { fail Bad { why: "unsupported compression method $method: ${shortened(name)}" } }
+            if why == "" { why = "unsupported compression method $method" }
+        }
+        if method == 0 && csize != usize_ && why == "" { fail Bad { why: "stored entry with two different sizes: ${shortened(name)}" } }
+        if csize > size || lho >= dir.at { fail Bad { why: "entry points outside the archive: ${shortened(name)}" } }
+        if usize_ > 1_099_511_627_776 { fail Bad { why: "entry claims more than 1 TB: ${shortened(name)}" } }
+        let is_dir = std.text.ends_with(name, "/")
+        if is_dir && usize_ != 0 { fail Bad { why: "folder entry with data: ${shortened(name)}" } }
+        let mtime: i64 = ntfs ?? (unix ?? from_dos(time, date))
+        out.push(Entry { name: name, is_dir: is_dir, method: method, flags: flags, crc: crc, csize: csize, usize_: usize_, lho: lho, data: 0u64, mtime: mtime, raw_name: raw_name.to_vec(), guessed: guessed, why: why })
+        p += 46 + nlen + elen + clen
+    }
+    if p != d.len() { fail Bad { why: "central directory has extra bytes (entry count is a lie)" } }
+
+    out.sort_by_key({ e => e.lho })
+    let comment = dir.comment.clone()
+    (out, comment, dir.at, mark)
+}
+
+/// Local headers: same name, data inside the archive, no two entries sharing bytes. Fills in
+/// where each entry's data starts. `out` is in archive order.
+fn check_local(fd: std.os.Fd, mut out: Vec<Entry>, limit: u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    // local headers: same name, data inside the archive, no two entries sharing bytes
+    let used: u64 = 0
+    // small entries lie close together, so one read brings many headers
+    let win: Vec<u8> = []
+    let win_at: u64 = 0
+    for i in 0..out.len() {
+        let lho = out[i].lho
+        if lho < used { fail Bad { why: "overlapping entries: ${shortened(out[i].name)}" } }
+        if lho + 30 > limit { fail Bad { why: "entry header outside the data area: ${shortened(out[i].name)}" } }
+        let need = 30 + out[i].raw_name.len()
+        if need > limit - lho { fail Bad { why: "local header does not match: ${shortened(out[i].name)}" } }
+        if lho < win_at || lho + need > win_at + win.len() {
+            win = read_exact(fd, lho, if out[i].csize < 4096 { std.num.min(std.num.max(need, 65536u64), limit - lho) } else { need })?
+            win_at = lho
+        }
+        let hv: [u8] = win.view_of()[lho - win_at..lho - win_at + need]
+        if rd(hv, 0, 4) != SIG_LOCAL || rd(hv, 8, 2) != out[i].method { fail Bad { why: "local header does not match: ${shortened(out[i].name)}" } }
+        let lflags = rd(hv, 6, 2)
+        if (lflags & 0x2061) != 0 { fail Bad { why: "local header does not match: ${shortened(out[i].name)}" } }
+        if (lflags & 8) == 0 {
+            let lc = rd(hv, 18, 4)
+            let lu = rd(hv, 22, 4)
+            if rd(hv, 14, 4) != out[i].crc.to_u64() || (lc != MAX32 && lc != out[i].csize) || (lu != MAX32 && lu != out[i].usize_) { fail Bad { why: "local header does not match: ${shortened(out[i].name)}" } }
+        }
+        let nlen = rd(hv, 26, 2)
+        let data = lho + 30 + nlen + rd(hv, 28, 2)
+        if nlen != out[i].raw_name.len() || data > limit { fail Bad { why: "local header does not match: ${shortened(out[i].name)}" } }
+        for k in 0..nlen {
+            if hv[30 + k] != out[i].raw_name[k] { fail Bad { why: "local and central name differ: ${shortened(out[i].name)}" } }
+        }
+        if out[i].csize > limit - data { fail Bad { why: "entry data runs past the data area: ${shortened(out[i].name)}" } }
+        out[i].data = data
+        used = data + out[i].csize
+    }
+}
+
+/// Opens an archive and returns its checked entries and its comment.
+pub fn open_directory(path: str) -> (Vec<Entry>, str) needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    open_expected(path, "")?
+}
+
+fn open_expected(path: str, expect: str) -> (Vec<Entry>, str) needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    let size = std.sys.Fs.size(fd)?
+    let (entries, comment, limit, _mark) = read_central(fd, size, false, expect)?
+    check_local(fd, mut entries, limit)?
+    (entries, comment)
+}
+
+/// For looking only: the central directory alone, unsafe names kept and marked.
+pub fn open_listing(path: str) -> (Vec<Entry>, str, str) needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    let size = std.sys.Fs.size(fd)?
+    let (entries, comment, _limit, mark) = read_central(fd, size, true, "")?
+    (entries, comment, mark)
+}
+
+/// Only the entries a selection names, fully checked.
+fn open_some(path: str, spec: str, expect: str) -> (Vec<Entry>, str) needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    let size = std.sys.Fs.size(fd)?
+    let (entries, comment, limit, _mark) = read_central(fd, size, true, expect)?
+    let take = chosen(entries, spec)?
+    let some: Vec<Entry> = []
+    for i in 0..entries.len() {
+        if !take[i] { continue }
+        if entries[i].why != "" { fail Bad { why: if refused_kind(entries[i].why) { "cannot unpack (${entries[i].why}): ${shortened(entries[i].name)}" } else { "unsafe entry name (${entries[i].why}): ${shortened(entries[i].name)}" } } }
+        some.push(entries[i].clone())
+    }
+    if some.len() == 0 { fail Bad { why: "nothing is selected" } }
+    check_local(fd, mut some, limit)?
+    (some, comment)
+}
+
+pub fn key_of(name: str) -> str needs { Kernel } {
+    let b: [u8] = name
+    let end = b.len()
+    if end > 0 && b[end - 1] == '/' { end -= 1 }
+    upper_name(std.text.from_utf8_lossy(b[0..end]))
+}
+
+/// How many bytes of `name` are the folder `prefix` (which ends in '/'), compared the way
+/// Windows compares names (letter case does not count); 0 when `name` is not inside it.
+pub fn under(name: str, prefix: str) -> u64 needs { Kernel } {
+    let p: [u8] = prefix
+    if p.len() == 0 { return 0u64 }
+    let b: [u8] = name
+    if std.text.starts_with(name, prefix) { return p.len() }
+    let want: u64 = 0
+    for i in 0..p.len() { if p[i] == '/' { want += 1 } }
+    let seen: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != '/' { continue }
+        seen += 1
+        if seen < want { continue }
+        let head = std.text.from_utf8_lossy(b[0..i + 1])
+        return if upper_name(head) == upper_name(prefix) { i + 1 } else { 0u64 }
+    }
+    0u64
+}
+
+/// Parent paths of `name`, without trailing slash, outermost first.
+fn parents(name: str) -> Vec<str> {
+    let b: [u8] = name
+    let out: Vec<str> = []
+    for i in 0..b.len() {
+        if b[i] == '/' && i + 1 < b.len() { out.push(std.text.from_utf8_lossy(b[0..i])) }
+    }
+    out
+}
+
+/// No duplicate names (case-insensitive), no name that is both a file and a folder, and not so
+/// many or so deep folders that keeping their paths would fill the memory.
+pub fn check_tree(entries: Vec<Entry>) needs { Kernel } fails { Bad } {
+    let all: std.Set<str> = std.Set.new()
+    let files: std.Set<str> = std.Set.new()
+    for i in 0..entries.len() {
+        let key = key_of(entries[i].name)
+        if !entries[i].is_dir { files.insert(key.clone()) }
+        if !all.insert(key) { fail Bad { why: "duplicate name: ${shortened(entries[i].name)}" } }
+    }
+    let folders: std.Set<str> = std.Set.new()
+    let bytes: u64 = 0
+    for i in 0..entries.len() {
+        for p in parents(entries[i].name) {
+            let key = key_of(p)
+            if files.contains(key.clone()) { fail Bad { why: "a file is also used as a folder: ${shortened(entries[i].name)}" } }
+            let n: [u8] = key
+            let size = n.len()
+            if folders.insert(key) { bytes += size }
+            if bytes > FOLDER_BYTES { fail Bad { why: "too many or too deep folders in this archive" } }
+        }
+    }
+}
+
+pub struct Done {
+    created: bool
+    untimed: bool
+    unmarked: bool
+    error: str
+}
+
+/// Counts the bytes, writes them when unpacking, and stops on Ctrl+C.
+fn write_to(out: u64, data: [u8], write: bool, m: Meter) needs { Kernel } fails { std.sys.IoError, Bad } {
+    if m.stopped() { fail Bad { why: "stopped" } }
+    if write {
+        let end = m.written.fetch_add(data.len(), std.sync.Ordering.Relaxed) + data.len()
+        if m.injected(end) {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 112i32 }, path: "a file (injected for a test)" }
+        }
+        write_handle(out, data)?
+    }
+    m.add(data.len())
+}
+
+/// Checks and writes one entry's bytes; CRC and size must match exactly.
+fn decode(src: std.os.Fd, out: u64, e: Entry, write: bool, m: Meter) needs { std.sys.Fs, Kernel } fails { std.sys.IoError, Bad } {
+    let crc = 0u32
+    let total: u64 = 0
+    if e.method == 0 {
+        while total < e.csize {
+            let d = read_exact(src, e.data + total, std.num.min(CHUNK, e.csize - total))?
+            crc = std.hash.crc32_from(crc, d.view_of())
+            total += d.len()
+            write_to(out, d.view_of(), write, m)?
+        }
+    } else if e.usize_ <= SMALL && e.csize <= SMALL + SMALL / 8 {
+        let z = read_exact(src, e.data, e.csize)?
+        let plain: Vec<u8> = Vec.with_capacity<u8>(e.usize_)
+        let opts = std.compress.deflate.Options { max_out: e.usize_, max_blocks: 1_000_000u64, size_hint: e.usize_ }
+        let used = std.compress.deflate.inflate_consumed_into(z.view_of(), opts, 32768u64, mut plain) catch {
+            _ => bad("damaged or longer than stated: ${shortened(e.name)}")?,
+        }
+        if used.consumed != e.csize { fail Bad { why: "compressed size is wrong: ${shortened(e.name)}" } }
+        crc = std.hash.crc32(plain.view_of())
+        total = plain.len()
+        write_to(out, plain.view_of(), write, m)?
+    } else {
+        // the std library only streams gzip, so dress the raw deflate data up as a gzip member
+        let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: e.usize_ })
+        let plain: Vec<u8> = []
+        let head: [u8; 10] = [31u8, 139u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+        let trail: Vec<u8> = []
+        trail.push_u32_le(e.crc)
+        trail.push_u32_le((e.usize_ & MAX32).to_u32())
+        let at: u64 = 0
+        let stage: u64 = 0
+        while stage < 3 {
+            let chunk: Vec<u8> = if stage == 0 {
+                stage = 1
+                head.to_vec()
+            } else if at < e.csize {
+                let c = read_exact(src, e.data + at, std.num.min(STEP, e.csize - at))?
+                at += c.len()
+                c
+            } else {
+                stage = 3
+                trail.clone()
+            }
+            let first = true
+            while true {
+                let feed: [u8] = if first { chunk.view_of() } else { "" }
+                first = false
+                let step = dec.push_bounded(feed, CHUNK, mut plain) catch {
+                    _ => bad("damaged, wrong CRC or longer than stated: ${shortened(e.name)}")?,
+                }
+                if plain.len() == 0 { break }
+                crc = std.hash.crc32_from(crc, plain.view_of())
+                total += plain.len()
+                if total > e.usize_ { fail Bad { why: "more data than stated: ${shortened(e.name)}" } }
+                write_to(out, plain.view_of(), write, m)?
+                plain.clear()
+            }
+        }
+        while true {
+            let n = dec.finish_bounded(CHUNK, mut plain) catch {
+                _ => bad("damaged, wrong CRC or longer than stated: ${shortened(e.name)}")?,
+            }
+            if plain.len() == 0 { break }
+            crc = std.hash.crc32_from(crc, plain.view_of())
+            total += plain.len()
+            if total > e.usize_ { fail Bad { why: "more data than stated: ${shortened(e.name)}" } }
+            write_to(out, plain.view_of(), write, m)?
+            plain.clear()
+        }
+        if !std.compress.gzip.Decoder.is_finished(dec) { fail Bad { why: "compressed data ends too early: ${shortened(e.name)}" } }
+        if std.compress.gzip.Decoder.members(dec) != 1 { fail Bad { why: "more than one stream in one entry: ${shortened(e.name)}" } }
+    }
+    if total != e.usize_ { fail Bad { why: "size differs from the stated size: ${shortened(e.name)}" } }
+    if crc != e.crc { fail Bad { why: "CRC mismatch: ${shortened(e.name)}" } }
+}
+
+fn set_time(path: str, mtime: i64, m: Meter) -> bool needs { std.sys.Fs } {
+    if m.fail_times { return false }
+    try {
+        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime } })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Where the files of one run go: the temporary folder, where it really is, and the mark they get.
+pub struct Target {
+    root: str
+    real: Vec<u16>
+    mark: Vec<u8>
+}
+
+fn entry_failed(created: bool, error: str) -> Done {
+    Done { created: created, untimed: false, unmarked: false, error: error.clone() }
+}
+
+fn one_file(src: std.os.Fd, to: Target, e: Entry, write: bool, id: u64, m: Meter) -> Done needs { std.sys.Fs, Kernel } {
+    if e.is_dir { return entry_failed(false, "") }
+    if m.stopped() { return entry_failed(false, "stopped") }
+    m.at(id)
+    let h = NO_HANDLE
+    let created = false
+    let done = try {
+        if write {
+            let path = "${to.root}/${e.name}"
+            h = create_new(path)?
+            created = true
+            // somebody may have put a link into the folder meanwhile: nothing goes in before this
+            if !is_inside(h, to.real.view_of()) {
+                delete_on_close(h)
+                created = false
+                fail Bad { why: "a folder was replaced by a link while unpacking, stopped before writing: ${shortened(e.name)}" }
+            }
+            decode(src, h, e, true, m)?
+            let unmarked = to.mark.len() > 0 && (m.no_streams || !put_mark(path, to.mark.view_of()))
+            let untimed = m.fail_times || !set_written(h, e.mtime)
+            Done { created: true, untimed: untimed, unmarked: unmarked, error: "" }
+        } else {
+            decode(src, NO_HANDLE, e, false, m)?
+            entry_failed(false, "")
+        }
+    } catch {
+        std.sys.IoError { kind, path } => entry_failed(created, io_text(kind, shortened(e.name))),
+        Bad { why } => entry_failed(created, why.clone()),
+    }
+    if h != NO_HANDLE && !close_checked(h) && done.error == "" { return entry_failed(created, "could not be finished on disk: ${shortened(e.name)}") }
+    done
+}
+
+/// A few entries with the archive opened once.
+fn some_files(archive: str, to: Target, entries: Vec<Entry>, ids: Vec<u64>, from: u64, until: u64, write: bool, m: Meter) -> Vec<Done> needs { std.sys.Fs, Kernel } {
+    let out: Vec<Done> = []
+    try {
+        let src = std.sys.Fs.open(archive, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close(move src) catch { _ => () }
+        for i in from..until {
+            let done = one_file(src, to, entries[i], write, ids[i], m)
+            let stop = done.error != ""
+            out.push(move done)
+            if stop { break }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => { out.push(entry_failed(false, io_text(kind, path))) },
+    }
+    out
+}
+
+pub struct Ran {
+    files: u64
+    untimed: u64
+    unmarked: u64
+    bytes: u64
+    failure: str
+    made: Vec<str>
+}
+
+/// Decodes all entries, several at once; with `write` they go under the target.
+pub fn run_entries(archive: str, to: Target, entries: Vec<Entry>, ids: Vec<u64>, threads: u64, write: bool, m: Meter) -> Ran
+needs { std.sys.Fs, std.tasks.Tasks, Kernel } {
+    let ran = Ran { files: 0u64, untimed: 0u64, unmarked: 0u64, bytes: 0u64, failure: "", made: [] }
+    let first: u64 = 0
+    while first < entries.len() && ran.failure == "" {
+        if m.stopped() { ran.failure = "stopped"; break }
+        let n = std.num.min(256u64, entries.len() - first)
+        let groups = (n + 7) / 8
+        let results = std.tasks.for_n_bounded(groups, threads, { g => some_files(archive, to, entries, ids, first + g * 8, first + std.num.min(n, g * 8 + 8), write, m) })
+        for g in 0..results.len() {
+            for k in 0..results[g].len() {
+                let i = first + g * 8 + k
+                if results[g][k].untimed { ran.untimed += 1 }
+                if results[g][k].unmarked { ran.unmarked += 1 }
+                if results[g][k].created { ran.made.push("${to.root}/${entries[i].name}") }
+                if results[g][k].error != "" {
+                    ran.failure = results[g][k].error.clone()
+                } else if !entries[i].is_dir {
+                    ran.files += 1
+                    ran.bytes += entries[i].usize_
+                }
+            }
+        }
+        first += n
+    }
+    ran
+}
+
+/// Removes what this run made in its temporary folder, newest first. Nothing else is touched.
+fn undo(root: str, real: Vec<u16>, files: Vec<str>, dirs: Vec<str>) needs { Kernel } {
+    for f in files { remove_inside(real.view_of(), f) }
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        remove_inside(real.view_of(), "$root/${dirs[i]}")
+    }
+    remove_empty(root)
+}
+
+fn folders_of(entries: Vec<Entry>, m: Meter) -> Vec<str> needs { Kernel } {
+    let seen: std.Set<str> = std.Set.new()
+    let dirs: Vec<str> = []
+    for i in 0..entries.len() {
+        if m.stopped() { break }
+        if entries[i].name == ROOT { continue }
+        let all = parents(entries[i].name)
+        if entries[i].is_dir {
+            let b: [u8] = entries[i].name
+            all.push(std.text.from_utf8_lossy(b[0..b.len() - 1]))
+        }
+        for d in all {
+            if seen.insert(key_of(d)) { dirs.push(d.clone()) }
+        }
+    }
+    dirs.sort_by_key({ d => std.text.upper(d) })
+    dirs
+}
+
+/// Gives the finished folder or file its real name. A virus scanner may hold it for a moment.
+pub fn publish(tmp: str, dest: str) -> u32 needs { std.tasks.Tasks, Kernel } {
+    let err = move_new(tmp, dest)
+    let tries: u64 = 0
+    while (err == 5u32 || err == 32u32) && tries < 20 {
+        std.tasks.sleep(std.time.millis(250)) catch { _ => () }
+        err = move_new(tmp, dest)
+        tries += 1
+    }
+    err
+}
+
+/// Which unpacked files are not there any more. One listing per folder: asking about each file on
+/// its own took almost a second for a few thousand files.
+fn missing_files(dest: str, entries: Vec<Entry>) -> Vec<str> needs { Kernel } {
+    let listed: std.Map<str, bool> = std.Map.new()
+    let present: std.Map<str, bool> = std.Map.new()
+    let gone: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].is_dir { continue }
+        let b: [u8] = entries[i].name
+        let cut = b.len()
+        while cut > 0 && b[cut - 1] != '/' { cut -= 1 }
+        let parent = std.text.from_utf8_lossy(b[0..cut])
+        if !listed.contains(parent.clone()) {
+            listed.insert(parent.clone(), true)
+            try {
+                for found in list_folder("$dest/$parent")? { present.insert("$parent${found.name}", true) }
+            } catch {
+                std.sys.IoError { .. } => {},
+            }
+        }
+        if !present.contains(entries[i].name.clone()) && !file_there("$dest/${entries[i].name}") { gone.push(entries[i].name.clone()) }
+    }
+    gone
+}
+
+fn unpack_inner(archive: str, wanted: str, entries: Vec<Entry>, o: Opts, m: Meter, total: u64, auto: str) -> Report
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Kernel } {
+    let dest = wanted.clone()
+    let tmp = partial_name(dest, std.sys.Process.pid())
+    let made = false
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    let failure: str = ""
+    let done: u64 = 0
+    let bytes: u64 = 0
+    let time_errors: u64 = 0
+    let mark_errors: u64 = 0
+    let real: Vec<u16> = []
+    try {
+        let folders = folders_of(entries, m)
+        std.sys.Fs.create_dir(tmp)?
+        made = true
+        real = real_path_of(tmp)
+        for d in folders {
+            if m.stopped() { break }
+            std.sys.Fs.create_dir("$tmp/$d")?
+            dirs.push(d.clone())
+        }
+        let ids: Vec<u64> = []
+        for i in 0..entries.len() { ids.push(i) }
+        m.start(3u64, total)
+        let to = Target { root: tmp.clone(), real: real.clone(), mark: mark_of(archive) }
+        let ran = run_entries(archive, to, entries, ids, o.threads, true, m)
+        mark_errors = ran.unmarked
+        files = ran.made.clone()
+        failure = ran.failure.clone()
+        done = ran.files
+        time_errors = ran.untimed
+        bytes = ran.bytes
+    } catch {
+        std.sys.IoError { kind, path } => { failure = io_text(kind, path) },
+    }
+    if failure == "" && m.stopped() { failure = "stopped" }
+    if failure == "" {
+        for i in 0..entries.len() {
+            if entries[i].is_dir && entries[i].name != ROOT {
+                let b: [u8] = entries[i].name
+                let folder = std.text.from_utf8_lossy(b[0..b.len() - 1])
+                if !set_time("$tmp/$folder", entries[i].mtime, m) { time_errors += 1 }
+            }
+        }
+        // an empty target that was there before is replaced; a folder with anything in it cannot be removed
+        // RemoveDirectoryW only: it cannot take a file or a folder with something in it
+        let attributes: u32 = 0u32
+        if auto == "" {
+            attributes = folder_attributes(dest)
+            // a link that appeared under the name is left alone
+            if (attributes & 0x400u32) != 0u32 { attributes = 0u32 }
+            if attributes != 0u32 {
+                set_folder_attributes(dest, 128u32)
+                remove_empty(dest)
+            }
+        }
+        let err = publish(tmp, dest)
+        if attributes != 0u32 { set_folder_attributes(dest, attributes) }
+        while auto != "" && (err == 183u32 || err == 80u32) {
+            dest = free_name(auto, "")
+            err = publish(tmp, dest)
+        }
+        if err == 183u32 || err == 80u32 {
+            failure = "the target appeared meanwhile, it was left as is: $dest"
+        } else if err != 0u32 {
+            return Report { code: 1u8, lines: ["error: everything was unpacked and checked, but the folder could not be renamed (Windows error $err)", "the files are in: $tmp"] }
+        }
+    }
+    // virus protection may take a file away right after it was written: that is not "OK"
+    if failure == "" {
+        let gone = missing_files(dest, entries)
+        if gone.len() > 0 {
+            let lines: Vec<str> = ["error: ${gone.len()} file(s) disappeared right after unpacking. Virus protection has probably removed them; see Windows Security, Protection history."]
+            for name in gone {
+                if lines.len() < 11 { lines.push("  MISSING: ${printable(shortened(name))}") }
+            }
+            lines.push("the other files are in $dest")
+            return Report { code: 1u8, lines: lines }
+        }
+    }
+    if failure != "" {
+        if made { undo(tmp, real, files, dirs) }
+        if made && there(tmp) {
+            return Report { code: if failure == "stopped" { 130u8 } else { 1u8 }, lines: ["error: $failure", "part of it could not be removed (another program may hold it) and is left in: $tmp"] }
+        }
+        if failure == "stopped" { return Report { code: 130u8, lines: [if m.stop_event != 0 { "stopped, nothing was left behind" } else { "stopped by Ctrl+C, nothing was left behind" }] } }
+        return Report { code: 1u8, lines: ["error: $failure", "nothing was left behind"] }
+    }
+    let note: str = if time_errors > 0 { " (warning: $time_errors file or folder times could not be set)" } else { "" }
+    let lines: Vec<str> = ["unpacked ${entries.len()} entries, $done files, $bytes bytes OK$note", "into $dest"]
+    let letters = letters_note(entries)
+    if letters != "" { lines.push(letters) }
+    let hidden = direction_warnings(entries)
+    for line in hidden { lines.push(line.clone()) }
+    if mark_errors > 0 { lines.push("warning: the archive is marked as coming from the internet, but $mark_errors file(s) could not be marked (this drive may not be able to). Windows will not warn you about them.") }
+    let code: u8 = if mark_errors > 0 || time_errors > 0 || hidden.len() > 0 { 5u8 } else { 0u8 }
+    Report { code: code, lines: lines }
+}
+
+fn total_size(entries: Vec<Entry>) -> u64 {
+    let total: u64 = 0
+    for i in 0..entries.len() { total += entries[i].usize_ }
+    total
+}
+
+fn names_of(entries: Vec<Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() { out.push(entries[i].name.clone()) }
+    out
+}
+
+/// Lines that tell what names with hidden text-direction characters really are.
+pub fn direction_warnings(entries: Vec<Entry>) -> Vec<str> {
+    let found: Vec<str> = []
+    let count: u64 = 0
+    for i in 0..entries.len() {
+        if !hidden_direction(entries[i].name) && !padded(entries[i].name) { continue }
+        count += 1
+        if found.len() < 10 {
+            let ending = real_ending(entries[i].name)
+            let what: str = if ending == "" { "a file with no ending" } else { "a $ending file" }
+            found.push("  really $what: ${printable(shortened(squeezed(entries[i].name)))}")
+        }
+    }
+    if count == 0 { return [] }
+    let out: Vec<str> = ["WARNING: $count name(s) hide text-direction characters or long runs of spaces, which make Explorer show a different ending than the file has."]
+    for line in found { out.push(line.clone()) }
+    if count > 10 { out.push("  and ${count - 10} more") }
+    out.push("Do not open such a file if you expected a picture or a document.")
+    out
+}
+
+/// Something the user should read before the window goes away (exit code 5).
+/// `front`: bytes before the first file of the archive.
+fn warned_about(comment: str, entries: Vec<Entry>, front: u64) -> bool {
+    std.text.starts_with(comment, "INCOMPLETE") || front > 0 || direction_warnings(entries).len() > 0
+}
+
+/// A new folder of our own below the user's temporary folder.
+fn peek_folder() -> str needs { std.sys.Fs, std.sys.Env, Kernel } fails { std.sys.IoError, Bad } {
+    let temp: str = std.sys.Env.var_non_empty("TEMP") ?? ""
+    if temp == "" { fail Bad { why: "there is no temporary folder" } }
+    let root = "${absolute(temp)}\\KitsuneZip"
+    if !there(root) { std.sys.Fs.create_dir(root)? }
+    free_name("$root\\look", "")
+}
+
+fn first_file(entries: Vec<Entry>) -> str {
+    for i in 0..entries.len() {
+        if !entries[i].is_dir { return entries[i].name.clone() }
+    }
+    ""
+}
+
+/// Shows the file, selected, in Explorer. It is never opened or run.
+fn show_in_explorer(path: str, o: Opts) needs { std.sys.Stdio, Gui, Look, Kernel } {
+    let full = absolute(path)
+    // by its full path: a bare name would be looked for in the current folder first
+    let program = "${windows_folder(false)}\\explorer.exe"
+    let folder = windows_folder(true)
+    if o.no_shell {
+        say("would show: $full")
+        say("would start: $program in $folder")
+        return
+    }
+    let verb = wide("open")
+    let args = wide("/select,\"$full\"")
+    let _ = Look.shell(0u64, verb.view_of(), wide(program).view_of(), args.view_of(), wide(folder).view_of(), 1i32)
+}
+
+/// Bytes before the first file; entries are in archive order. Only meaningful for a whole archive.
+fn front_of(entries: Vec<Entry>) -> u64 {
+    if entries.len() > 0 { entries[0].lho } else { 0u64 }
+}
+
+fn warn_about(comment: str, front: u64) needs { std.sys.Stdio } {
+    if std.text.starts_with(comment, "INCOMPLETE") { say("WARNING: this archive says about itself: ${shortened(comment)}") }
+    if front > 0 { say("note: there are $front bytes of other data in front of the first file; they are ignored") }
+}
+
+/// Very large and very much larger than the archive: go on only when the user says so.
+fn check_large(archive: str, total: u64, o: Opts) needs { std.sys.Fs, std.sys.Stdio, Look, Kernel } fails { std.sys.IoError, Bad } {
+    if o.allow_large || total <= o.large_limit { return }
+    let size = std.sys.Fs.stat(archive)?.len
+    if total / 100 < std.num.max(size, 1u64) { return }
+    let text = "this archive would unpack to ${megabytes(total)}, ${total / std.num.max(size, 1u64)} times its own size"
+    if !o.window { fail Bad { why: "$text. Nothing was written. If you expect that, add --allow-large." } }
+    if o.boxes {
+        let question = wide("$text.\n\nUnpack it anyway?")
+        let title = wide("Kitsune Zip")
+        // yes/no, "no" preselected, no icon (an icon brings a sound)
+        if Look.message_box(0u64, question.view_of(), title.view_of(), 0x104u32) != 6i32 { fail Bad { why: "not unpacked. Nothing was written." } }
+        return
+    }
+    say("$text.")
+    say("Type y and press Enter to unpack it anyway, or just press Enter to stop.")
+    let line = std.bytes.Bytes.with_capacity(16u64)
+    let _ = std.sys.Stdio.read_in(mut line)?
+    let typed: [u8] = line.view_of()
+    if typed.len() == 0 || (typed[0] != 'y' && typed[0] != 'Y') { fail Bad { why: "not unpacked. Nothing was written." } }
+}
+
+pub fn unpack(archive: str, dest_arg: str, o: Opts) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Kernel, Gui, Look } {
+    try {
+        let (entries, comment) = if o.only == "" { open_expected(archive, o.expect)? } else { open_some(archive, o.only, o.expect)? }
+        check_tree(entries)?
+        // a selection starts in the middle of the archive: that is not data in front
+        let front = if o.only == "" { front_of(entries) } else { 0u64 }
+        warn_about(comment, front)
+        let auto: str = ""
+        let dest: str = ""
+        if dest_arg == "" {
+            auto = zip_stem(absolute(archive))
+            if o.peek {
+                auto = peek_folder()?
+            } else if o.only != "" {
+                auto = "${with_short_name(auto, 240)} (selection)"
+            }
+            dest = free_name(auto, "")
+            if dest != auto { say("note: $auto already exists, unpacking into $dest") }
+        } else {
+            dest = absolute(dest_arg)
+            if too_long(dest) { fail Bad { why: "$TOO_LONG: $dest" } }
+        }
+        if there(dest) {
+            if !(std.sys.Fs.stat(dest)?.kind is .Dir) || std.sys.Fs.list(dest)?.len() != 0 { fail Bad { why: "target exists and is not an empty folder: $dest" } }
+        }
+        let (parent, _base) = split_path(dest)
+        if !is_folder(parent) { fail Bad { why: "the folder to unpack into does not exist (is the drive there?): $parent" } }
+        tell_leftovers(dest, o.quiet)
+        let total = total_size(entries)
+        let need = total + entries.len() * 4096 + RESERVE
+        let asked: Option<u64> = if o.free_fails { .None } else if o.free is .Some(f) { .Some(f) } else { free_bytes(parent) }
+    let free: u64 = asked ?? 0u64
+        if asked.is_none() {
+            if !o.force { fail Bad { why: "could not check free space on $parent. Nothing was written. Add --force-space to go on without the check." } }
+            say("warning: could not check free space on $parent. Continuing because of --force-space.")
+        } else if free < need {
+            let text = "not enough free space: ${megabytes(total)} to unpack plus a ${megabytes(RESERVE)} reserve, the target drive has ${megabytes(free)}"
+            if !o.force { fail Bad { why: "$text. Nothing was written." } }
+            say("warning: $text. Continuing because of --force-space.")
+        }
+        check_large(archive, total, o)?
+        let names = names_of(entries)
+        let m = Meter.new(o.quiet || o.boxes, o.fail_at)
+        m.fail_times = o.fail_times
+        m.no_streams = o.no_streams
+        m.stop_event = o.stop_event
+        m.job = 3u64
+        m.window = o.window
+        let report = scope {
+            let watcher = fork { watch(m, names) }
+            let r = unpack_inner(archive, dest, entries, o, m, total, auto)
+            m.done_with(r.code == 0u8 || r.code == 5u8)
+            m.wait_cleared()
+            for line in r.lines { say(line) }
+            if o.window && r.code == 0u8 && !warned_about(comment, entries, front) { say("done, this window closes in 3 seconds") }
+            std.tasks.Task.join_ok(move watcher)
+            r
+        }
+        let code: u8 = if report.code == 0u8 && warned_about(comment, entries, front) { 5u8 } else { report.code }
+        if o.peek && (code == 0u8 || code == 5u8) { show_in_explorer("$dest/${first_file(entries)}", o) }
+        code
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("error: ${io_text(kind, path)}")
+            1u8
+        },
+        Bad { why } => {
+            say("error: $why")
+            1u8
+        },
+    }
+}
+
+fn test_inner(archive: str, entries: Vec<Entry>, o: Opts, m: Meter, total: u64) -> Report needs { std.sys.Fs, std.tasks.Tasks, Kernel } {
+    let ids: Vec<u64> = []
+    for i in 0..entries.len() { ids.push(i) }
+    m.start(2u64, total)
+    let ran = run_entries(archive, Target { root: "", real: [], mark: [] }, entries, ids, o.threads, false, m)
+    if m.stopped() { return Report { code: 130u8, lines: [if m.stop_event != 0 { "stopped" } else { "stopped by Ctrl+C" }] } }
+    if ran.failure != "" { return Report { code: 1u8, lines: ["error: ${ran.failure}"] } }
+    Report { code: 0u8, lines: ["tested ${entries.len()} entries, ${ran.files} files, ${ran.bytes} bytes OK"] }
+}
+
+pub fn test_archive(archive: str, o: Opts) -> u8
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, Kernel, Gui } {
+    try {
+        let (entries, comment) = open_expected(archive, o.expect)?
+        check_tree(entries)?
+        warn_about(comment, front_of(entries))
+        for line in direction_warnings(entries) { say(line) }
+        let letters = letters_note(entries)
+        if letters != "" { say(letters) }
+        let total = total_size(entries)
+        let names = names_of(entries)
+        let m = Meter.new(o.quiet || o.boxes, 0u64)
+        m.job = 2u64
+        m.stop_event = o.stop_event
+        m.window = o.window
+        let report = scope {
+            let watcher = fork { watch(m, names) }
+            let r = test_inner(archive, entries, o, m, total)
+            m.done_with(r.code == 0u8)
+            m.wait_cleared()
+            for line in r.lines { say(line) }
+            if o.window && r.code == 0u8 && !warned_about(comment, entries, front_of(entries)) { say("done, this window closes in 3 seconds") }
+            std.tasks.Task.join_ok(move watcher)
+            r
+        }
+        if report.code == 0u8 && warned_about(comment, entries, front_of(entries)) { 5u8 } else { report.code }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("error: ${io_text(kind, path)}")
+            1u8
+        },
+        Bad { why } => {
+            say("error: $why")
+            1u8
+        },
+    }
+}
+
+fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn pad_left(n: u64, width: u64) -> str {
+    let s = "$n"
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i = b.len()
+    while i < width {
+        out.push(' ')
+        i += 1
+    }
+    out.push_bytes(b)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn list_archive(archive: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Kernel } {
+    try {
+        let (entries, comment) = open_directory(archive)?
+        say("        size       packed  changed           name")
+        let size: u64 = 0
+        let packed: u64 = 0
+        for i in 0..entries.len() {
+            let t = std.time.Timestamp { ns: entries[i].mtime }
+            let off: i64 = std.sys.Clock.zone_offset(t) catch { _ => 0i64 }
+            let d = std.time.at_offset(t, off)
+            let when = "${d.date.year}-${two(d.date.month.to_u64())}-${two(d.date.day.to_u64())} ${two(d.time.hour.to_u64())}:${two(d.time.minute.to_u64())}"
+            say("${pad_left(entries[i].usize_, 12)} ${pad_left(entries[i].csize, 12)}  $when  ${entries[i].name}")
+            size += entries[i].usize_
+            packed += entries[i].csize
+        }
+        say("${entries.len()} entries, $size bytes, $packed packed")
+        warn_about(comment, front_of(entries))
+        for line in direction_warnings(entries) { say(line) }
+        let letters = letters_note(entries)
+        if letters != "" { say(letters) }
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("error: ${io_text(kind, path)}")
+            1u8
+        },
+        Bad { why } => {
+            say("error: $why")
+            1u8
+        },
+    }
+}

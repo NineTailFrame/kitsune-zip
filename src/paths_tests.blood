@@ -1,0 +1,48 @@
+namespace packer
+
+test "names near the limit of Windows" {
+    let long: Vec<str> = []
+    for _ in 0..255u64 { long.push("å") }
+    let name = std.text.join(long, "")
+    assert !too_long("C:\\d\\$name") && too_long("C:\\d\\${name}a") && too_long("C:\\${name}a")
+    let (parent, base) = split_path(with_short_name("C:\\d\\$name", 200))
+    let b: [u8] = base
+    assert parent == "C:\\d" && b.len() == 400 && with_short_name("C:\\d\\x", 200) == "C:\\d\\x"
+    // a letter of two units is not cut in half
+    assert with_short_name("C:\\a😀b", 2) == "C:\\a" && with_short_name("C:\\a😀b", 3) == "C:\\a😀"
+}
+
+test "long-path prefixes are taken off" {
+    assert without_prefix("\\\\?\\C:\\a\\b") == "C:\\a\\b"
+    assert without_prefix("\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x"
+    assert without_prefix("C:\\a") == "C:\\a"
+}
+
+test "roots keep their backslash" {
+    assert is_root("C:\\")
+    assert is_root("\\\\server\\share\\")
+    assert !is_root("C:\\a")
+    assert !is_root("\\\\server\\share\\a")
+    assert tidy_end("C:") == "C:\\"
+    assert tidy_end("C:\\a\\") == "C:\\a"
+    assert tidy_end("\\\\server\\share") == "\\\\server\\share\\"
+}
+
+test "splitting a path" {
+    let (a, b) = split_path("C:\\x.zip")
+    assert a == "C:\\" && b == "x.zip"
+    let (c, d) = split_path("\\\\server\\share\\x.zip")
+    assert c == "\\\\server\\share\\" && d == "x.zip"
+    let (e, f) = split_path("C:\\d\\x.zip")
+    assert e == "C:\\d" && f == "x.zip"
+}
+
+test "names made from other names" {
+    assert without_extension("C:\\d\\report.pdf") == "C:\\d\\report"
+    assert without_extension("C:\\d\\.env") == "C:\\d\\.env"
+    assert without_extension("d/.env") == "d/.env"
+    assert without_extension("C:\\d.e\\file") == "C:\\d.e\\file"
+    assert zip_stem("C:\\d\\a.ZIP") == "C:\\d\\a"
+    assert zip_stem("C:\\d\\a") == "C:\\d\\a unpacked"
+    assert zip_stem("C:\\d\\CON.zip") == "C:\\d\\unpacked"
+}

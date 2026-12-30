@@ -1,0 +1,154 @@
+/// Paths, temporary names and leftovers.
+namespace packer
+
+pub const RESERVE: u64 = 500_000_000
+
+/// (folder, last part) of an absolute Windows path.
+pub fn split_path(full: str) -> (str, str) {
+    let b: [u8] = full
+    let i = b.len()
+    while i > 0 && b[i - 1] != '\\' && b[i - 1] != '/' { i -= 1 }
+    if i == 0 { return (".", full.clone()) }
+    let base = std.text.from_utf8_lossy(b[i..b.len()])
+    let parent = std.text.from_utf8_lossy(b[0..i - 1])
+    if is_root(parent) { return ("$parent\\", base) }
+    (parent, base)
+}
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => !(kind is .NotFound),
+    }
+}
+
+pub const TOO_LONG: str = "Windows allows at most 255 characters in one name, this one is longer"
+
+/// The length of a name as Windows counts it (UTF-16).
+fn units(name: str) -> u64 {
+    let b: [u8] = name
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if (b[i] & 0xC0u8) != 0x80u8 { n += if b[i] >= 0xF0u8 { 2u64 } else { 1u64 } }
+    }
+    n
+}
+
+pub fn too_long(path: str) -> bool {
+    let (_parent, base) = split_path(path)
+    units(base) > 255
+}
+
+/// `path` with its last part cut to at most `room` characters.
+pub fn with_short_name(path: str, room: u64) -> str {
+    let (_parent, base) = split_path(path)
+    if units(base) <= room { return path.clone() }
+    let b: [u8] = path
+    let n: [u8] = base
+    let at = b.len() - n.len()
+    let used: u64 = 0
+    while at < b.len() {
+        used += if b[at] >= 0xF0u8 { 2u64 } else { 1u64 }
+        if used > room { break }
+        at += 1
+        while at < b.len() && (b[at] & 0xC0u8) == 0x80u8 { at += 1 }
+    }
+    std.text.from_utf8_lossy(b[0..at])
+}
+
+/// A temporary name beside `target` that is not in use.
+pub fn partial_name(target: str, pid: u32) -> str needs { std.sys.Fs } {
+    let start = with_short_name(target, 200)
+    let name = "$start.kitsunezip-partial-$pid"
+    let n: u64 = 2
+    while there(name) {
+        name = "$start.kitsunezip-partial-$pid-$n"
+        n += 1
+    }
+    name
+}
+
+/// Unfinished files or folders of this target, from a killed run or one still going.
+pub fn leftovers(parent: str, base: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try {
+        let prefix = std.text.upper("${with_short_name(base, 200)}.kitsunezip-partial-")
+        for e in std.sys.Fs.list(parent)? {
+            if std.text.starts_with(std.text.upper(e.name), prefix) { out.push("$parent\\${e.name}") }
+        }
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    out
+}
+
+pub fn tell_leftovers(target: str, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let (parent, base) = split_path(target)
+    for path in leftovers(parent, base) {
+        if !quiet { say("note: unfinished leftover from an earlier (or still running) run, not used and not deleted: $path") }
+    }
+}
+
+pub struct Report {
+    code: u8
+    lines: Vec<str>
+}
+
+/// `path` without its ".zip", for naming the folder to unpack into.
+fn zip_stem(path: str) -> str {
+    let b: [u8] = path
+    if b.len() > 4 && std.text.ends_with(std.text.upper(path), ".ZIP") {
+        let stem = std.text.from_utf8_lossy(b[0..b.len() - 4])
+        let (_p, base) = split_path(stem)
+        if check_name(base) == "" { return stem }
+        let (parent, _b) = split_path(path)
+        return "$parent\\unpacked"
+    }
+    "${with_short_name(path, 240)} unpacked"
+}
+
+/// "FILE.ext" -> "FILE", the last dot of the last part only.
+fn without_extension(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '\\' && b[i - 1] != '/' {
+        i -= 1
+        if b[i] == '.' && i > 0 && b[i - 1] != '\\' && b[i - 1] != '/' { return std.text.from_utf8_lossy(b[0..i]) }
+    }
+    path.clone()
+}
+
+/// The first of "stem.ext", "stem (2).ext", ... that nothing has yet.
+pub fn free_name(stem: str, ext: str) -> str needs { std.sys.Fs } {
+    let name = "$stem$ext"
+    let n: u64 = 2
+    while there(name) {
+        name = "$stem ($n)$ext"
+        if too_long(name) { name = "${with_short_name(stem, 240)} ($n)$ext" }
+        n += 1
+    }
+    name
+}
+
+/// Where the archive of these sources goes: beside them, named after the file or folder.
+pub fn archive_stem(sources: Vec<str>) -> str needs { std.sys.Fs } {
+    let first = sources[0].clone()
+    if sources.len() == 1 {
+        return if is_folder(first) { first } else { without_extension(first) }
+    }
+    let (parent, _base) = split_path(first)
+    let (_up, name) = split_path(parent)
+    let base: str = if name == "" || check_name(name) != "" { "Archive" } else { name }
+    if is_root(parent) { return "$parent$base" }
+    "$parent\\$base"
+}

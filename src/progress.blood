@@ -1,0 +1,66 @@
+/// Everything that DRAWS the progress: state in, picture out. A picture window can later replace
+/// `draw_bar` and `draw_clear`; this text bar stays as the fallback.
+namespace packer
+
+/// One moment of a run: `phase` 1 packing, 2 checking, 3 unpacking; `left` in seconds, 0 = not known yet.
+pub struct View {
+    phase: u64
+    percent: u64
+    done: u64
+    total: u64
+    speed: u64
+    left: u64
+    name: str
+}
+
+/// The last `max` characters or so of a name, cut on a character border.
+fn tail(name: str, max: u64) -> str {
+    let b: [u8] = name
+    if b.len() <= max { return name.clone() }
+    let at = b.len() - max
+    while at < b.len() && (b[at] & 0xC0u8) == 0x80u8 { at += 1 }
+    let rest = std.text.from_utf8_lossy(b[at..b.len()])
+    "..$rest"
+}
+
+fn spaces(n: u64) -> str {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(' ') }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn chars(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if (b[i] & 0xC0u8) != 0x80u8 { n += 1 }
+    }
+    n
+}
+
+fn label(phase: u64) -> str {
+    if phase == 1 { "packing" } else if phase == 2 { "checking" } else { "unpacking" }
+}
+
+pub fn put(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { _ => () }
+}
+
+/// A plain line, for output that goes to a file or a pipe.
+pub fn draw_plain(v: View) needs { std.sys.Stdio } {
+    put("${label(v.phase)} ${v.percent}% (${megabytes(v.done)} of ${megabytes(v.total)})\n")
+}
+
+/// Redraws the one progress line; `shown` is what the last call returned.
+pub fn draw_bar(v: View, shown: u64) -> u64 needs { std.sys.Stdio } {
+    let left: str = if v.left > 0 { ", ${duration(v.left)} left" } else { "" }
+    let line = "${label(v.phase)} ${v.percent}%  ${megabytes(v.done)} of ${megabytes(v.total)}  ${v.speed / 1_000_000} MB/s$left  ${tail(printable(v.name), 18)}"
+    let width = chars(line)
+    let pad = spaces(if shown > width { shown - width } else { 0u64 })
+    put("\r$line$pad")
+    width
+}
+
+pub fn draw_clear(shown: u64) needs { std.sys.Stdio } {
+    if shown > 0 { put("\r${spaces(shown)}\r") }
+}

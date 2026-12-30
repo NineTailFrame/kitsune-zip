@@ -1,0 +1,29 @@
+namespace packer
+
+test "printed text cannot steer the terminal" {
+    assert printable("a\u{1b}]0;x\u{7}\n") == "a?]0;x??"
+    assert printable("photo_\u{202e}gnp.exe \u{9b}\u{7f}") == "photo_?gnp.exe ??"
+    assert printable("æøå 😀 – ok") == "æøå 😀 – ok"
+}
+
+test "very long and very deep names are refused" {
+    let deep: Vec<u8> = []
+    for _ in 0..201u64 { deep.push_bytes("a/") }
+    deep.push_bytes("x")
+    assert check_name(std.text.from_utf8_lossy(deep.view_of())) == "folders nested too deep"
+    let long: Vec<u8> = []
+    for _ in 0..8001u64 { long.push('a') }
+    assert check_name(std.text.from_utf8_lossy(long.view_of())) == "name too long"
+}
+
+test "a quoted drive root comes back as a root" {
+    assert quoted_root("D:\"") == "D:\\"
+    assert quoted_root("D:\\x") == "D:\\x"
+}
+
+test "names are compared like Windows does" {
+    provide { Kernel } {
+        assert upper_name("abc é.txt") == upper_name("ABC É.TXT")
+        assert upper_name("ı") != upper_name("i")
+    }
+}

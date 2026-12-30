@@ -1,0 +1,143 @@
+namespace packer
+
+fn one_entry(name: str, data: str) -> Vec<u8> {
+    let n: [u8] = name
+    let d: [u8] = data
+    let z: Vec<u8> = []
+    let crc = std.hash.crc32(d).to_u64()
+    w32(mut z, SIG_LOCAL)
+    w16(mut z, 20u64)
+    w16(mut z, 0x0800u64)
+    w16(mut z, 0u64)
+    w32(mut z, 0x00210000u64)
+    w32(mut z, crc)
+    w32(mut z, d.len())
+    w32(mut z, d.len())
+    w16(mut z, n.len())
+    w16(mut z, 0u64)
+    z.push_bytes(n)
+    z.push_bytes(d)
+    let at = z.len()
+    w32(mut z, SIG_CENTRAL)
+    w16(mut z, 20u64)
+    w16(mut z, 20u64)
+    w16(mut z, 0x0800u64)
+    w16(mut z, 0u64)
+    w32(mut z, 0x00210000u64)
+    w32(mut z, crc)
+    w32(mut z, d.len())
+    w32(mut z, d.len())
+    w16(mut z, n.len())
+    for _ in 0..6u64 { w16(mut z, 0u64) }
+    w32(mut z, 0u64)
+    z.push_bytes(n)
+    let len = z.len() - at
+    w32(mut z, SIG_END)
+    w32(mut z, 0u64)
+    w16(mut z, 1u64)
+    w16(mut z, 1u64)
+    w32(mut z, len)
+    w32(mut z, at)
+    w16(mut z, 0u64)
+    z
+}
+
+/// Writes the bytes to a temporary file and reads them as a zip: the names, or "refused".
+fn parse(zip: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Kernel } {
+    try {
+        let t = std.fs_ops.TempFile.create("kitsunezip-test")?
+        defer std.fs_ops.TempFile.remove(move t)
+        std.fs_ops.TempFile.write_all(t, zip.view_of())?
+        let found = names_or_refused(std.fs_ops.TempFile.path(t))
+        found
+    } catch {
+        std.sys.IoError { .. } => "no temporary file",
+    }
+}
+
+fn names_or_refused(path: str) -> str needs { std.sys.Fs, std.sys.Clock, Kernel } {
+    try {
+        let (entries, _comment) = open_directory(path)?
+        "${entries.len()} ${entries[0].name} ${entries[0].usize_}"
+    } catch {
+        std.sys.IoError { .. } => "cannot open",
+        Bad { .. } => "refused",
+    }
+}
+
+fn letters(raw: [u8], extra: [u8], marked: bool, page: u32, all_utf8: bool) -> str needs { Kernel } {
+    if letters_of(raw, extra, marked, page, all_utf8) is .Some(found) {
+        let (bytes, guess) = found
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        return if guess { "$text ?" } else { text }
+    }
+    "unreadable"
+}
+
+fn field(plain: [u8], better: str, version: u8) -> Vec<u8> {
+    let b: [u8] = better
+    let x: Vec<u8> = []
+    w16(mut x, 0x000Au64)
+    w16(mut x, 2u64)
+    w16(mut x, 0u64)
+    w16(mut x, 0x7075u64)
+    w16(mut x, b.len() + 5)
+    x.push(version)
+    w32(mut x, std.hash.crc32(plain).to_u64())
+    x.push_bytes(b)
+    x
+}
+
+test "names without the UTF-8 mark" {
+    provide { Kernel } {
+        let page = oem_page()
+        assert page > 1u32 && page != 65001u32
+        let fa: [u8; 3] = ['F', 0x86u8, '.']
+        assert letters(fa, "", false, 437u32, false) == "Få. ?" && letters(fa, "", false, 850u32, false) == "Få. ?"
+        // every byte is some letter there, and no two bytes the same one
+        for p in [437u32, 850u32, 1252u32] {
+            let seen: std.Set<str> = std.Set.new()
+            for i in 128..256u64 {
+                let one: [u8; 1] = [i.to_u8()]
+                let t = letters(one, "", false, p, false)
+                assert t != "unreadable" && !std.text.contains(t, "\u{FFFD}") && seen.insert(t)
+            }
+        }
+        let e: [u8; 1] = [0xE9u8]
+        assert letters(e, "", false, 1252u32, false) == "é ?"
+        // UTF-8 without the mark; marked but broken
+        assert letters("å.txt", "", false, 437u32, true) == "å.txt ?" && letters("a.txt", "", false, 437u32, false) == "a.txt"
+        assert letters("å.txt", "", true, 437u32, false) == "å.txt" && letters(fa, "", true, 437u32, false) == "unreadable"
+        // a Czech word of page 852 that is valid UTF-8 by chance: never without a word about it
+        let word: [u8; 6] = ['s', 'o', 'u', 't', 0xD8u8, 0xA7u8]
+        assert letters(word, "", false, 852u32, false) == "soutěž ?" && letters(word, "", false, 852u32, true) != "soutěž ?"
+        assert std.text.ends_with(letters(word, "", false, 852u32, true), " ?")
+        // the Unicode field counts only for this very name, in version 1
+        assert letters(fa, field(fa, "日本", 1u8).view_of(), false, 437u32, false) == "日本"
+        assert letters("o.txt", field("o.txt", "ø.txt", 1u8).view_of(), false, 437u32, false) == "ø.txt"
+        assert letters(fa, field(e, "日本", 1u8).view_of(), false, 437u32, false) == "Få. ?"
+        assert letters(fa, field(fa, "日本", 2u8).view_of(), false, 437u32, false) == "Få. ?"
+        assert letters("a.txt", field(fa, "../x", 1u8).view_of(), true, 437u32, false) == "a.txt"
+        // Japanese page: two bytes a letter, "\\" as a second byte, half a letter, UTF-8 only when all are
+        let hyo: [u8; 2] = [0x95u8, 0x5Cu8]
+        assert letters(hyo, "", false, 932u32, false) == "表 ?" && letters(hyo[0..1], "", false, 932u32, false) == "unreadable"
+        assert letters("å", "", false, 932u32, true) == "å ?" && letters("å", "", false, 932u32, false) != "å ?"
+    }
+}
+
+test "a good archive is read, a damaged header is refused" {
+    provide { Kernel, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemFs } {
+        assert parse(one_entry("a/b.txt", "hello")) == "1 a/b.txt 5"
+        assert parse(one_entry("../b.txt", "hello")) == "refused"
+        let cut = one_entry("a.txt", "hello")
+        cut.truncate(cut.len() - 1)
+        assert parse(cut) == "refused"
+        // "./" alone is what tar writes for the packed folder; "./" in front of a name without it is not
+        assert parse(one_entry("./", "")) == "1 ./ 0"
+        for n in ["./a.txt", "././", ".//", "./..", ".", "./x/../y"] { assert parse(one_entry(n, "")) == "refused" }
+        assert parse(one_entry("./", "hello")) == "refused"
+        let header = one_entry("a.txt", "hello")
+        header[0] = 0u8
+        assert parse(header) == "refused"
+    }
+}

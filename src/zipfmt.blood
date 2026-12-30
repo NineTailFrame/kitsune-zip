@@ -1,0 +1,102 @@
+/// Little-endian fields, DOS time, CRC combining.
+namespace packer
+
+pub const SIG_LOCAL: u64 = 0x04034b50
+pub const SIG_CENTRAL: u64 = 0x02014b50
+pub const SIG_END: u64 = 0x06054b50
+pub const SIG_END64: u64 = 0x06064b50
+pub const SIG_LOC64: u64 = 0x07064b50
+pub const MAX32: u64 = 0xFFFFFFFF
+pub const MAX16: u64 = 0xFFFF
+
+/// The caller guarantees `at + n <= d.len()`.
+pub fn rd(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v | (d[at + k].to_u64() << (8 * k)) }
+    v
+}
+
+pub fn w16(mut v: Vec<u8>, x: u64) { v.push_u16_le(x.to_u16()) }
+pub fn w32(mut v: Vec<u8>, x: u64) { v.push_u32_le(x.to_u32()) }
+pub fn w64(mut v: Vec<u8>, x: u64) { v.push_u64_le(x) }
+
+/// (dos time, dos date) in local time; clamped to 1980..2107.
+pub fn dos_time(ns: i64) -> (u64, u64) needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ns }
+    let off: i64 = std.sys.Clock.zone_offset(t) catch { _ => 0i64 }
+    let d = std.time.at_offset(t, off)
+    if d.date.year < 1980 { return (0u64, 33u64) }
+    if d.date.year > 2107 { return ((23u64 << 11) | (59u64 << 5) | 29u64, (127u64 << 9) | (12u64 << 5) | 31u64) }
+    let time = (d.time.hour.to_u64() << 11) | (d.time.minute.to_u64() << 5) | (d.time.second.to_u64() / 2)
+    let date = ((d.date.year.to_u64() - 1980) << 9) | (d.date.month.to_u64() << 5) | d.date.day.to_u64()
+    (time, date)
+}
+
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// DOS local time back to UTC nanoseconds.
+pub fn from_dos(time: u64, date: u64) -> i64 needs { std.sys.Clock } {
+    let y: i64 = (date >> 9).to_i64() + 1980
+    let m: i64 = std.num.clamp((date >> 5) & 15, 1, 12).to_i64()
+    let d: i64 = std.num.clamp(date & 31, 1, 31).to_i64()
+    let hour = std.num.min(time >> 11, 23u64).to_i64()
+    let minute = std.num.min((time >> 5) & 63, 59u64).to_i64()
+    let second = std.num.min(time & 31, 29u64).to_i64() * 2
+    let local = days_from_civil(y, m, d) * 86400 + hour * 3600 + minute * 60 + second
+    // the offset belongs to the UTC moment: guess with the local time, then look again at the guess
+    let first: i64 = std.sys.Clock.zone_offset(std.time.Timestamp { ns: local * 1_000_000_000 }) catch { _ => 0i64 }
+    let off: i64 = std.sys.Clock.zone_offset(std.time.Timestamp { ns: (local - first) * 1_000_000_000 }) catch { _ => first }
+    (local - off) * 1_000_000_000
+}
+
+fn gf2_times(mat: [u32], vec0: u32) -> u32 {
+    let sum = 0u32
+    let vec = vec0
+    let i: u64 = 0
+    while vec != 0u32 {
+        if (vec & 1u32) != 0u32 { sum = sum ^ mat[i] }
+        vec = vec >> 1
+        i += 1
+    }
+    sum
+}
+
+fn gf2_square(mut sq: [u32], mat: [u32]) {
+    for n in 0..32u64 { sq[n] = gf2_times(mat, mat[n]) }
+}
+
+/// CRC of A+B from crc(A), crc(B) and len(B) (zlib's method).
+pub fn crc_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    if len2 == 0 { return crc1 }
+    let odd: [u32; 32] = [0u32; 32]
+    let even: [u32; 32] = [0u32; 32]
+    odd[0] = 0xEDB88320u32
+    let row = 1u32
+    for n in 1..32u64 {
+        odd[n] = row
+        row = row << 1
+    }
+    gf2_square(mut even, odd)
+    gf2_square(mut odd, even)
+    let crc = crc1
+    let len = len2
+    while true {
+        gf2_square(mut even, odd)
+        if (len & 1) != 0 { crc = gf2_times(even, crc) }
+        len = len >> 1
+        if len == 0 { break }
+        gf2_square(mut odd, even)
+        if (len & 1) != 0 { crc = gf2_times(odd, crc) }
+        len = len >> 1
+        if len == 0 { break }
+    }
+    crc ^ crc2
+}

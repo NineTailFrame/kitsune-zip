@@ -1,0 +1,64 @@
+namespace packer
+
+test "ordinary names are fine" {
+    for n in ["a.txt", "dir/b c.bin", "æøå/😀.md", "folder/", "CONSOLE.txt", "COM0.txt", "LPT0.log", "COM10"] {
+        assert check_name(n) == ""
+    }
+}
+
+test "unsafe names are refused" {
+    for n in ["", "../x", "a/../b", "/abs", "a//b", "C:/x", "a\\b", "a:stream", "CON", "sub/nul.txt", "COM1 .log", "LPT9", "COM¹", "evil.", "dir /x", "a<b", "a?b"] {
+        assert check_name(n) != ""
+    }
+}
+
+test "an argument comes back the same from a command line" {
+    assert quoted_argument("C:\\a b\\c.txt") == "\"C:\\a b\\c.txt\""
+    assert quoted_argument("D:\\") == "\"D:\\\\\""
+    assert quoted_argument("a\\\"b") == "\"a\\\\\\\"b\""
+    assert quoted_argument("") == "\"\""
+}
+
+test "what a right-click job said: short text stays, long lists give way to the warning" {
+    let (short, cut) = fitted("packed 1 entries\nsaved as C:\\x.zip\ndone, this window closes in 3 seconds\n")
+    assert short == "packed 1 entries\nsaved as C:\\x.zip" && !cut
+    assert !worth_a_box(short)
+    assert worth_a_box("note: x\n$short") && worth_a_box("") && worth_a_box("$short\nnot kept: 1 links")
+    let many: Vec<str> = ["packed 1 entries", "saved as C:\\x.INCOMPLETE.zip"]
+    for i in 0..500u64 { many.push("MISSING: file number $i") }
+    many.push("WARNING: THE ARCHIVE IS INCOMPLETE.")
+    let (long, was_cut) = fitted(std.text.join(many, "\n"))
+    let n: [u8] = long
+    assert was_cut && n.len() < 1700 && std.text.contains(long, "WARNING: THE ARCHIVE IS INCOMPLETE.") && std.text.contains(long, "and 495 more")
+}
+
+test "capitals of letters outside ASCII" {
+    provide { Kernel } {
+        assert upper_name("fåü.txt") == "FÅÜ.TXT" && upper_name("日") == "日" && upper_name("") == ""
+        assert std.text.contains(upper_name("Müller.txt"), upper_name("mü"))
+        // two bytes and three bytes in UTF-8, one letter
+        assert upper_name("\u{2C65}") == upper_name("\u{23A}")
+        assert wide("å日").len() == 3 && wide("").len() == 1
+    }
+}
+
+test "a second copy that did not say everything" {
+    let (text, whole) = all_said("packed 1 entries\nnote: x\n$LAST_LINE\n")
+    assert whole && std.text.trim(text) == "packed 1 entries\nnote: x"
+    let (part, all) = all_said("packed 1 entries\nnot")
+    assert !all && part == "packed 1 entries\nnot"
+    assert std.text.contains(missing_note(4u32), "INCOMPLETE") && std.text.contains(missing_note(0u32), "missing")
+}
+
+test "a note with two very long paths keeps its middle" {
+    let long: Vec<str> = []
+    for _ in 0..40u64 { long.push("a long folder name") }
+    let path = std.text.join(long, "\\")
+    let (box, cut) = fitted("note: $path already exists, saving as $path (2).zip\n")
+    let shown = boxed(box)
+    assert cut && std.text.contains(shown, " already exists, saving as a long")
+}
+
+test "the page the Update button may open" {
+    assert releases_page() == "https://github.com/NineTailFrame/kitsune-zip/releases"
+}

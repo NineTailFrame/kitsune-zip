@@ -1,0 +1,205 @@
+/// Makes independently compressed blocks into one deflate stream. The std encoder has no
+/// "sync flush", so we walk the block to find the final block header and the last bit used.
+/// The walk only counts bits: one table step skips several literals and the length behind them.
+namespace packer
+
+const LIT_BITS: u64 = 11
+const DIST_BITS: u64 = 9
+/// Table entry: bits to skip, one of these flags, and in the third byte the index bits it used.
+/// LONG = the code is longer than the table index.
+const MATCH: u32 = 0x100
+const STOP: u32 = 0x200
+const LONG: u32 = 0x400
+
+/// Up to 57 bits from bit `pos`; the caller keeps 16 spare bytes behind the data.
+@inline fn peek(d: [u8], pos: u64) -> u64 { std.bytes.load_u64_le(d, pos >> 3) >> (pos & 7) }
+
+fn take(d: [u8], mut pos: u64, n: u64) -> u64 {
+    let v = peek(d, pos) & ((1u64 << n) - 1)
+    pos += n
+    v
+}
+
+/// Canonical Huffman code, for the rare codes the table does not hold.
+struct Code {
+    count: [u32; 16]
+    symbols: Vec<u16>
+}
+
+/// (symbol, code length), bit by bit.
+fn slow_symbol(c: Code, w: u64) -> (u64, u32) {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for l in 1..16u64 {
+        code = code | ((w >> (l - 1)) & 1)
+        let n = c.count[l].to_u64()
+        if code < first + n { return (c.symbols[index + code - first].to_u64(), l.to_u32()) }
+        index += n
+        first = (first + n) << 1
+        code = code << 1
+    }
+    (0xFFFFu64, 0u32)
+}
+
+/// Bits to skip for `symbol` with a code of `l` bits, and its kind.
+fn entry_of(symbol: u64, l: u32, is_dist: bool) -> u32 {
+    let used = l << 16
+    if is_dist { return if symbol < 30 { used | (l + std.compress.deflate.DIST_EXTRA[symbol].to_u32()) } else { STOP } }
+    if symbol < 256 { return used | l }
+    if symbol == 256 { return used | l | STOP }
+    if symbol > 285 { return STOP }
+    used | (l + std.compress.deflate.LENGTH_EXTRA[symbol - 257].to_u32()) | MATCH
+}
+
+fn build(lengths: [u8], bits: u64, is_dist: bool, mut code: Code, mut table: [u32]) {
+    for l in 0..16u64 { code.count[l] = 0u32 }
+    for i in 0..lengths.len() { code.count[lengths[i].to_u64()] += 1u32 }
+    code.count[0] = 0u32
+    let next: [u32; 16] = [0u32; 16]
+    let place: [u32; 16] = [0u32; 16]
+    for l in 1..16u64 {
+        next[l] = (next[l - 1] + code.count[l - 1]) << 1
+        place[l] = place[l - 1] + code.count[l - 1]
+    }
+    code.symbols.clear()
+    for _ in 0..lengths.len() { code.symbols.push(0u16) }
+    let size = 1u64 << bits
+    for i in 0..size { table[i] = LONG }
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l == 0 { continue }
+        code.symbols[place[l].to_u64()] = s.to_u16()
+        place[l] += 1u32
+        if l <= bits {
+            let at = std.compress.deflate.reverse_bits(next[l], l).to_u64()
+            let e = entry_of(s, l.to_u32(), is_dist)
+            while at < size {
+                table[at] = e
+                at += 1u64 << l
+            }
+        }
+        next[l] += 1u32
+    }
+}
+
+/// Lets one entry skip all the literals that fit in the index, and a length right behind them.
+fn chain_literals(mut table: [u32]) {
+    let singles: [u32; 2048] = [0u32; 2048]
+    for i in 0..2048u64 { singles[i] = table[i] }
+    for i in 0..2048u64 {
+        let e = singles[i]
+        while (e & (MATCH | STOP | LONG)) == 0u32 {
+            let used = e >> 16
+            let more = singles[i >> used.to_u64()]
+            if (more & (STOP | LONG)) != 0u32 || used + (more >> 16) > LIT_BITS.to_u32() { break }
+            e += more
+        }
+        table[i] = e
+    }
+}
+
+/// (bit offset of the final block's header, bit offset just past the stream); (0, 0) if it makes no sense.
+/// `d` has 16 spare bytes behind the `size` bytes of the stream.
+fn walk(d: [u8], size: u64) -> (u64, u64) {
+    let pos: u64 = 0
+    let limit = size * 8
+    let lit: [u32; 2048] = [0u32; 2048]
+    let dist: [u32; 512] = [0u32; 512]
+    let lit_code = Code { count: [0u32; 16], symbols: [] }
+    let dist_code = Code { count: [0u32; 16], symbols: [] }
+    while pos < limit {
+        let header = pos
+        let last = take(d, mut pos, 1)
+        let kind = take(d, mut pos, 2)
+        if kind == 3 { return (0u64, 0u64) }
+        if kind == 0 {
+            pos = (pos + 7) / 8 * 8
+            if pos + 32 > limit { return (0u64, 0u64) }
+            let n = take(d, mut pos, 16)
+            pos += 16 + n * 8
+        } else {
+            let lengths: [u8; 320] = [0u8; 320]
+            let nlit: u64 = 288
+            let ndist: u64 = 30
+            if kind == 1 {
+                for i in 0..288u64 { lengths[i] = if i < 144 { 8u8 } else if i < 256 { 9u8 } else if i < 280 { 7u8 } else { 8u8 } }
+                for i in 0..30u64 { lengths[288 + i] = 5u8 }
+            } else {
+                nlit = 257 + take(d, mut pos, 5)
+                ndist = 1 + take(d, mut pos, 5)
+                let ncode = 4 + take(d, mut pos, 4)
+                let cl: [u8; 19] = [0u8; 19]
+                for i in 0..ncode { cl[std.compress.deflate.CL_ORDER[i].to_u64()] = take(d, mut pos, 3).to_u8() }
+                build(cl, 7u64, false, mut lit_code, mut lit)
+                let i: u64 = 0
+                while i < nlit + ndist {
+                    if pos >= limit { return (0u64, 0u64) }
+                    let (s, l) = slow_symbol(lit_code, peek(d, pos))
+                    pos += l.to_u64()
+                    if s < 16 {
+                        lengths[i] = s.to_u8()
+                        i += 1
+                        continue
+                    }
+                    if s > 18 || (s == 16 && i == 0) { return (0u64, 0u64) }
+                    let value: u8 = if s == 16 { lengths[i - 1] } else { 0u8 }
+                    let reps: u64 = if s == 16 { 3 + take(d, mut pos, 2) } else if s == 17 { 3 + take(d, mut pos, 3) } else { 11 + take(d, mut pos, 7) }
+                    if i + reps > nlit + ndist { return (0u64, 0u64) }
+                    for _ in 0..reps {
+                        lengths[i] = value
+                        i += 1
+                    }
+                }
+            }
+            build(lengths[0..nlit], LIT_BITS, false, mut lit_code, mut lit)
+            chain_literals(mut lit)
+            build(lengths[nlit..nlit + ndist], DIST_BITS, true, mut dist_code, mut dist)
+            while true {
+                if pos >= limit { return (0u64, 0u64) }
+                let w = peek(d, pos)
+                let e = lit[w & 2047]
+                let f = dist[(w >> (e & 0xFFu32).to_u64()) & 511]
+                let is_match = (e >> 8) & 1u32
+                if ((e | (f * is_match)) & (STOP | LONG)) == 0u32 {
+                    pos += ((e & 0xFFu32) + (f & 0xFFu32) * is_match).to_u64()
+                    continue
+                }
+                if (e & LONG) != 0u32 {
+                    let (s, l) = slow_symbol(lit_code, w)
+                    e = entry_of(s, l, false)
+                }
+                let n = (e & 0xFFu32).to_u64()
+                pos += n
+                if (e & STOP) != 0u32 {
+                    if n == 0 { return (0u64, 0u64) }
+                    break
+                }
+                if (e & MATCH) == 0u32 { continue }
+                let (s, l) = slow_symbol(dist_code, w >> n)
+                f = entry_of(s, l, true)
+                if (f & STOP) != 0u32 { return (0u64, 0u64) }
+                pos += (f & 0xFFu32).to_u64()
+            }
+        }
+        if last == 1 { return (header, pos) }
+    }
+    (0u64, 0u64)
+}
+
+/// A non-final piece gets its BFINAL bit cleared and an empty stored block, so it ends on a byte.
+/// False means that the block could not be followed (never seen; the caller must treat it as an error).
+pub fn make_joinable(mut z: Vec<u8>, is_last: bool) -> bool {
+    if is_last { return true }
+    let size = z.len()
+    z.push_u64_le(0u64)
+    z.push_u64_le(0u64)
+    let (header, end) = walk(z.view_of(), size)
+    if end == 0 || (end + 7) / 8 != size { return false }
+    let byte = header >> 3
+    z[byte] = z[byte] & (255u8 ^ (1u8 << (header & 7).to_u8()))
+    if (end & 7) != 0 { z[end >> 3] = z[end >> 3] & ((1u8 << (end & 7).to_u8()) - 1u8) }
+    z.truncate((end + 3 + 7) / 8)
+    z.push_u32_le(0xFFFF0000u32)
+    true
+}

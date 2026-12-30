@@ -1,0 +1,31 @@
+namespace packer
+
+test "little-endian fields" {
+    let d: Vec<u8> = []
+    w16(mut d, 0x0201u64)
+    w32(mut d, 0x06050403u64)
+    assert rd(d.view_of(), 0, 2) == 0x0201
+    assert rd(d.view_of(), 2, 4) == 0x06050403
+}
+
+test "combined CRC equals the CRC of the whole" {
+    let a = "the quick brown fox "
+    let b = "jumps over the lazy dog"
+    let whole = "the quick brown fox jumps over the lazy dog"
+    let n: [u8] = b
+    assert crc_combine(std.hash.crc32(a), std.hash.crc32(b), n.len()) == std.hash.crc32(whole)
+}
+
+test "DOS time: clamped at both ends, out-of-range fields do not roll over" {
+    provide { std.sys.Clock.Live } {
+    let (_t, low) = dos_time(-5_000_000_000_000_000)
+    assert low == 33
+    let (t, high) = dos_time(6_000_000_000_000_000_000)
+    assert high == (127u64 << 9) | (12u64 << 5) | 31u64
+    assert t == (23u64 << 11) | (59u64 << 5) | 29u64
+    let date: u64 = (40u64 << 9) | (6u64 << 5) | 15u64
+    let wild: u64 = (31u64 << 11) | (63u64 << 5) | 31u64
+    let top: u64 = (23u64 << 11) | (59u64 << 5) | 29u64
+    assert from_dos(wild, date) == from_dos(top, date)
+    }
+}

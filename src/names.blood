@@ -1,0 +1,153 @@
+/// Which entry names are safe to create on Windows.
+namespace packer
+
+fn is_reserved(part: str) -> bool {
+    let b: [u8] = part
+    let end: u64 = 0
+    while end < b.len() && b[end] != '.' { end += 1 }
+    while end > 0 && b[end - 1] == ' ' { end -= 1 }
+    let base = std.text.upper(std.text.from_utf8_lossy(b[0..end]))
+    for r in ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$", "CLOCK$$"] {
+        if base == r { return true }
+    }
+    for dev in ["COM", "LPT"] {
+        if std.text.starts_with(base, dev) {
+            let n: [u8] = base
+            if n.len() == 4 && n[3] >= '1' && n[3] <= '9' { return true }
+            for sup in ["¹", "²", "³"] {
+                let s: [u8] = sup
+                if n.len() == 5 && n[3] == s[0] && n[4] == s[1] { return true }
+            }
+        }
+    }
+    false
+}
+
+fn check_part(part: str) -> str {
+    if part == "" { return "empty path part (absolute path or //)" }
+    if part == "." || part == ".." { return "'.' or '..' in path" }
+    let b: [u8] = part
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 32u8 { return "control character" }
+        if c == ':' { return "':' (drive letter or alternate data stream)" }
+        if c == '\\' { return "backslash" }
+        if c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' { return "character Windows forbids" }
+    }
+    if b[b.len() - 1] == '.' || b[b.len() - 1] == ' ' { return "trailing dot or space" }
+    if is_reserved(part) { return "reserved Windows name" }
+    ""
+}
+
+/// "" when `name` (forward slashes, a folder ends in '/') is safe, else the reason.
+pub fn check_name(name: str) -> str {
+    let b: [u8] = name
+    if b.len() == 0 { return "empty name" }
+    // each parent path is kept in full, so length and depth are bounded
+    if b.len() > 8000 { return "name too long" }
+    let depth: u64 = 0
+    for i in 0..b.len() { if b[i] == '/' { depth += 1 } }
+    if depth > 200 { return "folders nested too deep" }
+    let end = b.len()
+    if b[end - 1] == '/' { end -= 1 }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= end {
+        if i == end || b[i] == '/' {
+            let why = check_part(std.text.from_utf8_lossy(b[start..i]))
+            if why != "" { return why }
+            start = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Bytes of a hidden text-direction character at `b[i]` (U+202A..202E, U+2066..2069), else 0.
+fn direction_at(b: [u8], i: u64) -> u64 {
+    if i + 2 >= b.len() || b[i] != 0xE2u8 { return 0u64 }
+    let embed = b[i + 1] == 0x80u8 && b[i + 2] >= 0xAAu8 && b[i + 2] <= 0xAEu8
+    let isolate = b[i + 1] == 0x81u8 && b[i + 2] >= 0xA6u8 && b[i + 2] <= 0xA9u8
+    if embed || isolate { 3u64 } else { 0u64 }
+}
+
+pub fn hidden_direction(name: str) -> bool {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if direction_at(b, i) != 0 { return true }
+    }
+    false
+}
+
+/// The ending Windows acts on, whatever the name looks like: ".exe", or "" when there is none.
+pub fn real_ending(name: str) -> str {
+    let b: [u8] = name
+    let clean: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let skip = direction_at(b, i)
+        if skip != 0 {
+            i += skip
+            continue
+        }
+        if b[i] == '/' { clean.clear() } else { clean.push(b[i]) }
+        i += 1
+    }
+    let at = clean.len()
+    while at > 0 {
+        at -= 1
+        if clean[at] == '.' { return std.text.from_utf8_lossy(clean.view_of()[at..clean.len()]) }
+    }
+    ""
+}
+
+/// How many bytes of a space of any kind start at `i`; 0 for other characters.
+fn space_at(b: [u8], i: u64) -> u64 {
+    if b[i] == ' ' { return 1u64 }
+    if b[i] == 0xC2u8 && i + 1 < b.len() && b[i + 1] == 0xA0u8 { return 2u64 }
+    if i + 2 < b.len() && ((b[i] == 0xE2u8 && b[i + 1] == 0x80u8 && b[i + 2] <= 0x8Bu8) || (b[i] == 0xE3u8 && b[i + 1] == 0x80u8 && b[i + 2] == 0x80u8) || (b[i] == 0xE2u8 && b[i + 1] == 0xA0u8 && b[i + 2] == 0x80u8)) { return 3u64 }
+    0u64
+}
+
+/// Five or more spaces in a row: they push the real ending out of sight.
+pub fn padded(name: str) -> bool {
+    let b: [u8] = name
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let n = space_at(b, i)
+        if n == 0 {
+            run = 0
+            i += 1
+        } else {
+            run += 1
+            i += n
+            if run >= 5 { return true }
+        }
+    }
+    false
+}
+
+/// The name with every long run of spaces shown as " ~ ".
+pub fn squeezed(name: str) -> str {
+    if !padded(name) { return name.clone() }
+    let b: [u8] = name
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        let count: u64 = 0
+        while end < b.len() && space_at(b, end) != 0 {
+            end += space_at(b, end)
+            count += 1
+        }
+        if count >= 5 {
+            out.push_bytes(" ~ ")
+            i = end
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

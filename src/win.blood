@@ -1,0 +1,515 @@
+/// The few things the std library lacks on Windows.
+namespace packer
+
+pub shareable extern service Kernel {
+    /// where a DLL named without a folder is looked for (0x800: System32 only)
+    fn set_dll_dirs(flags: u32) -> i32 = "SetDefaultDllDirectories"
+    fn windows_dir(@ptr mut out: [u16], room: u32) -> u32 = "GetWindowsDirectoryW"
+    fn system_dir(@ptr mut out: [u16], room: u32) -> u32 = "GetSystemDirectoryW"
+    fn set_current_dir(@ptr path: [u16]) -> i32 = "SetCurrentDirectoryW"
+    fn create_event(@ptr security: [u8], manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    fn set_event(handle: u64) -> i32 = "SetEvent"
+    fn wait_one(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn terminate(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn to_wide(page: u32, flags: u32, src: [u8], mut dst: [u16]) -> i32 = "MultiByteToWideChar"
+    fn to_utf8(page: u32, flags: u32, src: [u16], mut dst: [u8], def: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn locale_info(locale: u32, kind: u32, @ptr mut text: [u16], room: i32) -> i32 = "GetLocaleInfoW"
+    fn set_variable(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW"
+    fn create_pipe(mut read: u64, mut write: u64, @ptr security: [u8], size: u32) -> i32 = "CreatePipe"
+    fn handle_flags(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    fn free_space(@ptr path: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn last_error() -> u32 = "GetLastError"
+    fn first_stream(@ptr path: [u16], level: i32, @ptr mut data: [u8], flags: u32) -> u64 = "FindFirstStreamW"
+    fn next_stream(h: u64, @ptr mut data: [u8]) -> i32 = "FindNextStreamW"
+    fn find_close(h: u64) -> i32 = "FindClose"
+    fn find_first(@ptr path: [u16], level: i32, @ptr mut data: [u8], op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW"
+    fn find_next(h: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW"
+    fn handle_info(h: u64, class: i32, @ptr mut data: [u8], len: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn full_path(@ptr path: [u16], len: u32, @ptr mut out: [u16], part: u64) -> u32 = "GetFullPathNameW"
+    fn console_processes(@ptr mut list: [u32], count: u32) -> u32 = "GetConsoleProcessList"
+    fn set_console_page(page: u32) -> i32 = "SetConsoleOutputCP"
+    fn console_page() -> u32 = "GetConsoleOutputCP"
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_file(h: u64, mut data: [u8], mut got: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(h: u64, data: [u8], mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn close_handle(h: u64) -> i32 = "CloseHandle"
+    fn final_path(h: u64, @ptr mut out: [u16], len: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    fn file_info(h: u64, class: i32, data: [u8]) -> i32 = "SetFileInformationByHandle"
+    fn set_file_time(h: u64, created: u64, accessed: u64, mut written: u64) -> i32 = "SetFileTime"
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW"
+    fn map_case(locale: u32, flags: u32, src: [u16], mut dst: [u16]) -> i32 = "LCMapStringW"
+}
+
+/// UTF-8 to NUL-terminated UTF-16.
+pub fn wide(s: str) -> Vec<u16> needs { Kernel } {
+    let b: [u8] = s
+    let w: Vec<u16> = []
+    for _ in 0..b.len() + 1 { w.push(0u16) }
+    if b.len() > 0 { w.truncate(std.num.max(Kernel.to_wide(65001u32, 0u32, b, mut w.view_of_mut()), 0i32).to_u64()) } else { w.truncate(0u64) }
+    w.push(0u16)
+    w
+}
+
+fn from_wide(w: [u16]) -> str needs { Kernel } {
+    if w.len() == 0 { return "" }
+    let out: Vec<u8> = []
+    for _ in 0..w.len() * 3 + 1 { out.push(0u8) }
+    let n = Kernel.to_utf8(65001u32, 0u32, w, mut out.view_of_mut(), 0u64, 0u64)
+    out.truncate(std.num.max(n, 0i32).to_u64())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The number of this PC's old ("OEM") code page, which 7-Zip and Windows tar use for names. Never ask
+/// Windows for "the OEM page" (1) or "the ANSI page" (0): this program's manifest makes both UTF-8.
+pub fn oem_page() -> u32 needs { Kernel } {
+    let text: [u16; 12] = [0u16; 12]
+    let n = Kernel.locale_info(0x800u32, 0xBu32, mut text, 12i32)
+    let page = 0u32
+    for i in 0..std.num.clamp(n, 0i32, 12i32).to_u64() {
+        if text[i] >= 48u16 && text[i] <= 57u16 { page = page * 10u32 + (text[i] - 48u16).to_u32() }
+    }
+    // a language without an old page of its own: the one the zip format names
+    if page < 2u32 || page == 65001u32 { 437u32 } else { page }
+}
+
+/// A name written in an old code page. `.None` when some byte is no letter there.
+pub fn from_page(page: u32, raw: [u8]) -> Option<str> needs { Kernel } {
+    if raw.len() == 0 { return .Some("") }
+    let w: Vec<u16> = []
+    for _ in 0..raw.len() { w.push(0u16) }
+    // 8: fail instead of putting a replacement letter
+    let n = Kernel.to_wide(page, 8u32, raw, mut w.view_of_mut())
+    if n <= 0i32 { return .None }
+    w.truncate(n.to_u64())
+    for i in 0..w.len() { if w[i] == 0xFFFDu16 { return .None } }
+    .Some(from_wide(w.view_of()))
+}
+
+/// Windows itself never comes back from starting another program when its temporary folder has 261
+/// characters or more. It takes that folder from TMP, else TEMP, else USERPROFILE: when the one it would
+/// take is very long, our own TMP becomes a short one. This program itself only uses TEMP.
+pub fn short_tmp() needs { std.sys.Env, Kernel } {
+    let now: str = std.sys.Env.var_non_empty("TMP") ?? ""
+    if now == "" { now = std.sys.Env.var_non_empty("TEMP") ?? "" }
+    if now == "" { now = std.sys.Env.var_non_empty("USERPROFILE") ?? "" }
+    let b: [u8] = now
+    if b.len() < 200 { return }
+    let name = wide("TMP")
+    let value = wide("${windows_folder(false)}\\Temp")
+    let _ = Kernel.set_variable(name.view_of(), value.view_of())
+}
+
+/// Without a `\\?\` in front: the std file calls add it again themselves when a path is long, and
+/// they turn `/` into `\` only when it is not there.
+pub fn without_prefix(path: str) -> str {
+    let b: [u8] = path
+    if std.text.starts_with(path, "\\\\?\\UNC\\") {
+        let rest = std.text.from_utf8_lossy(b[8..b.len()])
+        return "\\\\$rest"
+    }
+    if std.text.starts_with(path, "\\\\?\\") && b.len() >= 6 && b[5] == ':' { return std.text.from_utf8_lossy(b[4..b.len()]) }
+    path.clone()
+}
+
+/// `X:\` or `\\server\share`: a whole drive or share.
+pub fn is_root(path: str) -> bool {
+    let b: [u8] = path
+    let n = b.len()
+    while n > 0 && b[n - 1] == '\\' { n -= 1 }
+    if n == 2 && b[1] == ':' { return true }
+    if !std.text.starts_with(path, "\\\\") { return false }
+    let separators: u64 = 0
+    for i in 2..n {
+        if b[i] == '\\' { separators += 1 }
+    }
+    separators < 2
+}
+
+/// A root written with its closing backslash, everything else without one.
+pub fn tidy_end(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    while n > 0 && b[n - 1] == '\\' { n -= 1 }
+    let bare = std.text.from_utf8_lossy(b[0..n])
+    if is_root(bare) { "$bare\\" } else { bare }
+}
+
+/// Absolute path with backslashes only.
+pub fn absolute(path: str) -> str needs { Kernel } {
+    let p = wide(without_prefix(path))
+    let out: Vec<u16> = []
+    for _ in 0..33000u64 { out.push(0u16) }
+    let n = Kernel.full_path(p.view_of(), 33000u32, mut out.view_of_mut(), 0u64).to_u64()
+    if n == 0 || n >= 33000 { return path.clone() }
+    tidy_end(without_prefix(from_wide(out.view_of()[0..n])))
+}
+
+/// Free bytes for this user on the drive holding the existing folder `dir`.
+pub fn free_bytes(dir: str) -> Option<u64> needs { Kernel } {
+    let avail: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    let w = std.sys.to_win32_wide_path(dir)
+    if Kernel.free_space(w.view_of(), mut avail, mut total, mut free) == 0i32 { return .None }
+    .Some(avail)
+}
+
+/// Rename without replacing, written through to the disk. 0 = done, else the Windows error.
+pub fn move_new(from: str, to: str) -> u32 needs { Kernel } {
+    let a = std.sys.to_win32_wide_path(from)
+    let b = std.sys.to_win32_wide_path(to)
+    if Kernel.move_file(a.view_of(), b.view_of(), 8u32) != 0i32 { return 0u32 }
+    let e = Kernel.last_error()
+    if e == 0u32 { 1u32 } else { e }
+}
+
+/// Read-only, hidden or system.
+pub fn has_attributes(path: str) -> bool needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    let a = Kernel.attributes(w.view_of())
+    a != 0xFFFFFFFFu32 && (a & 7u32) != 0u32
+}
+
+/// Alternate data streams of a file or folder (the normal content does not count).
+pub fn extra_streams(path: str) -> u64 needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    let data: Vec<u8> = []
+    for _ in 0..600u64 { data.push(0u8) }
+    let h = Kernel.first_stream(w.view_of(), 0i32, mut data.view_of_mut(), 0u32)
+    if h == 0xFFFFFFFFFFFFFFFFu64 { return 0u64 }
+    let n: u64 = 0
+    while true {
+        // the name starts at byte 8, UTF-16; the normal content is "::$DATA"
+        if !(data[8] == ':' && data[10] == ':') { n += 1 }
+        if Kernel.next_stream(h, mut data.view_of_mut()) == 0i32 { break }
+    }
+    Kernel.find_close(h)
+    n
+}
+
+/// Switches the console to UTF-8; returns the page to put back.
+pub fn utf8_console() -> u32 needs { Kernel } {
+    let old = Kernel.console_page()
+    Kernel.set_console_page(65001u32)
+    old
+}
+
+pub fn restore_console(page: u32) needs { Kernel } {
+    if page != 0u32 {
+        let _ = Kernel.set_console_page(page)
+    }
+}
+
+/// True when the window was opened for this program only (double-click, menu, drop).
+pub fn own_window() -> bool needs { Kernel } {
+    let list: [u32; 4] = [0u32; 4]
+    Kernel.console_processes(mut list, 4u32) == 1u32
+}
+
+pub fn no_console() -> bool needs { Kernel } {
+    let list: [u32; 4] = [0u32; 4]
+    Kernel.console_processes(mut list, 4u32) == 0u32
+}
+
+pub const NO_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Upper case the way Windows compares names: letter by letter, language-neutral.
+pub fn upper_name(s: str) -> str needs { Kernel } {
+    let w = wide(s)
+    let n = w.len() - 1
+    if n == 0 { return "" }
+    let out: Vec<u16> = []
+    for _ in 0..n { out.push(0u16) }
+    let got = Kernel.map_case(0x7fu32, 0x200u32, w.view_of()[0..n], mut out.view_of_mut())
+    if got <= 0i32 { return std.text.upper(s) }
+    from_wide(out.view_of()[0..got.to_u64()])
+}
+
+fn os_error(path: str, code: u32) -> std.sys.IoError {
+    let kind: std.sys.IoKind = if code == 2u32 || code == 3u32 { .NotFound } else if code == 5u32 { .Denied } else if code == 80u32 || code == 183u32 { .Exists } else { .Other { code: code.to_i32() } }
+    std.sys.io(kind, path)
+}
+
+/// A new file that did not exist before (a link under that name is not followed). Others may not
+/// rename or delete it while it is open, which also pins the folders above it.
+pub fn create_new(path: str) -> u64 needs { Kernel } fails { std.sys.IoError } {
+    let w = std.sys.to_win32_wide_path(path)
+    let h = Kernel.create_file(w.view_of(), 0x40010000u32, 3u32, 0u64, 1u32, 0x00200080u32, 0u64)
+    if h == NO_HANDLE {
+        let e = Kernel.last_error()
+        fail os_error(path, e)
+    }
+    h
+}
+
+pub fn write_handle(h: u64, data: [u8]) needs { Kernel } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < data.len() {
+        let done = 0u32
+        if Kernel.write_file(h, data[at..data.len()], mut done, 0u64) == 0i32 {
+            let e = Kernel.last_error()
+            fail os_error("the file being written", e)
+        }
+        if done == 0u32 { fail std.sys.io(.Other { code: 112i32 }, "the file being written") }
+        at += done.to_u64()
+    }
+}
+
+pub fn close_checked(h: u64) -> bool needs { Kernel } {
+    Kernel.close_handle(h) != 0i32
+}
+
+pub fn close_file(h: u64) needs { Kernel } {
+    let _ = Kernel.close_handle(h)
+}
+
+/// Where an open handle really is, links resolved. Empty when the drive cannot tell.
+pub fn real_path(h: u64) -> Vec<u16> needs { Kernel } {
+    let out: Vec<u16> = []
+    for _ in 0..600u64 { out.push(0u16) }
+    let n = Kernel.final_path(h, mut out.view_of_mut(), 600u32, 0u32).to_u64()
+    if n >= 600 && n < 40000 {
+        out.clear()
+        for _ in 0..n + 1 { out.push(0u16) }
+        let again = Kernel.final_path(h, mut out.view_of_mut(), (n + 1).to_u32(), 0u32).to_u64()
+        out.truncate(if again <= n { again } else { 0u64 })
+        return out
+    }
+    out.truncate(if n < 600 { n } else { 0u64 })
+    out
+}
+
+/// True when the open handle is below the folder `root` (from `real_path`; empty = no check possible).
+pub fn is_inside(h: u64, root: [u16]) -> bool needs { Kernel } {
+    if root.len() == 0 { return true }
+    let p = real_path(h)
+    if p.len() <= root.len() + 1 { return false }
+    for i in 0..root.len() {
+        if p[i] != root[i] { return false }
+    }
+    p[root.len()] == 92u16
+}
+
+pub fn delete_on_close(h: u64) needs { Kernel } {
+    let yes: [u8; 1] = [1u8]
+    let _ = Kernel.file_info(h, 4i32, yes)
+}
+
+/// Opens a folder, file or link itself, without following it.
+fn open_self(path: str, access: u32) -> u64 needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    Kernel.create_file(w.view_of(), access, 7u32, 0u64, 3u32, 0x02200000u32, 0u64)
+}
+
+pub fn real_path_of(folder: str) -> Vec<u16> needs { Kernel } {
+    let h = open_self(folder, 0u32)
+    if h == NO_HANDLE { return [] }
+    let p = real_path(h)
+    close_file(h)
+    p
+}
+
+/// Removes a file or an empty folder, but only if it really lies below `root`.
+pub fn remove_inside(root: [u16], path: str) needs { Kernel } {
+    let h = open_self(path, 0x00010000u32)
+    if h == NO_HANDLE { return }
+    if is_inside(h, root) { delete_on_close(h) }
+    close_file(h)
+}
+
+/// Sets the changed time (ns since 1970) through the open file.
+pub fn set_written(h: u64, ns: i64) -> bool needs { Kernel } {
+    let ticks = ns / 100 + 116444736000000000
+    if ticks <= 0 { return false }
+    let t = ticks.to_u64()
+    Kernel.set_file_time(h, 0u64, 0u64, mut t) != 0i32
+}
+
+/// The "came from the internet" mark of a file, reduced to its zone (no addresses); empty without one.
+pub fn mark_of(path: str) -> Vec<u8> needs { Kernel } {
+    let w = std.sys.to_win32_wide_path("$path:Zone.Identifier")
+    let h = Kernel.create_file(w.view_of(), 0x80000000u32, 7u32, 0u64, 3u32, 0u32, 0u64)
+    if h == NO_HANDLE {
+        // no such stream (or a drive without streams): no mark. Blocked: assume the worst
+        let e = Kernel.last_error()
+        return if e == 5u32 || e == 32u32 || e == 33u32 { zone_mark('3') } else { [] }
+    }
+    let data: Vec<u8> = []
+    for _ in 0..4096u64 { data.push(0u8) }
+    let got = 0u32
+    let ok = Kernel.read_file(h, mut data.view_of_mut(), mut got, 0u64)
+    close_file(h)
+    let n: u64 = if ok == 0i32 { 0u64 } else { std.num.min(got.to_u64(), 4096u64) }
+    let key: [u8] = "ZoneId="
+    let i: u64 = 0
+    let harmless = false
+    while i + 8 <= n {
+        let same = true
+        for k in 0..7u64 { if data[i + k] != key[k] { same = false } }
+        if same && (data[i + 7] == '3' || data[i + 7] == '4') { return zone_mark(data[i + 7]) }
+        if same && data[i + 7] >= '0' && data[i + 7] <= '2' { harmless = true }
+        i += 1
+    }
+    // nothing readable: another spelling or encoding, or the zone sits further in
+    if harmless { return [] }
+    zone_mark('3')
+}
+
+fn zone_mark(zone: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("[ZoneTransfer]\r\nZoneId=")
+    out.push(zone)
+    out.push_bytes("\r\n")
+    out
+}
+
+/// False when the drive has no streams (FAT) or the write failed.
+pub fn put_mark(path: str, mark: [u8]) -> bool needs { Kernel } {
+    let w = std.sys.to_win32_wide_path("$path:Zone.Identifier")
+    let h = Kernel.create_file(w.view_of(), 0x40000000u32, 7u32, 0u64, 2u32, 0u32, 0u64)
+    if h == NO_HANDLE { return false }
+    let done = 0u32
+    let ok = Kernel.write_file(h, mark, mut done, 0u64)
+    close_file(h)
+    ok != 0i32 && done.to_u64() == mark.len()
+}
+
+/// Attributes of an existing folder, or 0.
+pub fn folder_attributes(path: str) -> u32 needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    let a = Kernel.attributes(w.view_of())
+    if a == 0xFFFFFFFFu32 || (a & 16u32) == 0u32 { 0u32 } else { a }
+}
+
+pub fn set_folder_attributes(path: str, attributes: u32) needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    let _ = Kernel.set_attributes(w.view_of(), attributes)
+}
+
+/// Removes an EMPTY folder. Never a file, never a folder with something in it.
+pub fn remove_empty(path: str) needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    let _ = Kernel.remove_dir(w.view_of())
+}
+
+pub struct Found {
+    name: str
+    /// the name holds half of a UTF-16 pair, so it cannot be written in UTF-8 and back
+    broken: bool
+    attrs: u32
+    size: u64
+    mtime: i64
+}
+
+/// What a folder holds, with size, date and attributes from the listing itself (no file is opened).
+/// Windows may lag behind here for a file that is being written or has several names.
+pub fn list_folder(dir: str) -> Vec<Found> needs { Kernel } fails { std.sys.IoError } {
+    let out: Vec<Found> = []
+    let raw: Vec<u8> = []
+    for _ in 0..592u64 { raw.push(0u8) }
+    // FindExInfoBasic (no short names), FindExSearchNameMatch, FIND_FIRST_EX_LARGE_FETCH
+    let h = Kernel.find_first(std.sys.to_win32_wide_path("$dir/*").view_of(), 1i32, mut raw.view_of_mut(), 0i32, 0u64, 2u32)
+    if h == NO_HANDLE {
+        let e = Kernel.last_error()
+        if e == 2u32 { return out }
+        fail os_error(dir, e)
+    }
+    let e = 0u32
+    while e == 0u32 {
+        let d: [u8] = raw.view_of()
+        let units: Vec<u16> = []
+        let k: u64 = 44
+        while k < 564 && (d[k] != 0u8 || d[k + 1] != 0u8) {
+            units.push(rd(d, k, 2).to_u16())
+            k += 2
+        }
+        let name = from_wide(units.view_of())
+        if name != "." && name != ".." {
+            let ticks = rd(d, 20, 8).to_i64()
+            out.push(Found { name: name, broken: half_pair(units.view_of()), attrs: rd(d, 0, 4).to_u32(), size: (rd(d, 28, 4) << 32) | rd(d, 32, 4), mtime: std.num.clamp(ticks - 116_444_736_000_000_000, -92_233_720_368_547_758i64, 92_233_720_368_547_758i64) * 100 })
+        }
+        if Kernel.find_next(h, mut raw.view_of_mut()) == 0i32 { e = Kernel.last_error() }
+    }
+    let _ = Kernel.find_close(h)
+    if e != 18u32 { fail os_error(dir, e) }
+    out
+}
+
+fn half_pair(u: [u16]) -> bool {
+    let i: u64 = 0
+    while i < u.len() {
+        if u[i] >= 0xD800u16 && u[i] <= 0xDBFFu16 {
+            if i + 1 >= u.len() || u[i + 1] < 0xDC00u16 || u[i + 1] > 0xDFFFu16 { return true }
+            i += 2
+            continue
+        }
+        if u[i] >= 0xDC00u16 && u[i] <= 0xDFFFu16 { return true }
+        i += 1
+    }
+    false
+}
+
+/// Where a file or folder named as a source really is (links above it resolved); empty when unknown.
+pub fn real_name_of(path: str) -> str needs { Kernel } {
+    let w = real_path_of(path)
+    from_wide(w.view_of())
+}
+
+/// The real name of `rel` (forward slashes) below the real folder `root`.
+pub fn inside_name(root: str, rel: str) -> str {
+    if root == "" { return "" }
+    let b: [u8] = rel
+    let out: Vec<u8> = []
+    for i in 0..b.len() { out.push(if b[i] == '/' { '\\' } else { b[i] }) }
+    let tail = std.text.from_utf8_lossy(out.view_of())
+    let r: [u8] = root
+    if r[r.len() - 1] == '\\' { "$root$tail" } else { "$root\\$tail" }
+}
+
+/// True when the open file is the one at `real` (no link was passed on the way).
+pub fn opened_is(fd: std.os.Fd, real: str) -> bool needs { Kernel } {
+    let found: str = std.os.with_win32_handle(fd.borrow(), { h => from_wide(real_path(h).view_of()) }) ?? ""
+    found == "" || found == real
+}
+
+/// Alternate data streams of a file that is already open.
+pub fn open_streams(fd: std.os.Fd, path: str) -> u64 needs { Kernel } {
+    let data: [u8; 1024] = [0u8; 1024]
+    let ok: i32 = std.os.with_win32_handle(fd.borrow(), { h => Kernel.handle_info(h, 7i32, mut data, 1024u32) }) ?? 0i32
+    if ok == 0i32 {
+        // more than fits here (234): count them the long way; other errors: a drive without streams
+        return if Kernel.last_error() == 234u32 { extra_streams(path) } else { 0u64 }
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 28 <= 1024 {
+        if rd(data, at + 4, 4) >= 4 && !(data[at + 24] == ':' && data[at + 26] == ':') { n += 1 }
+        let next = rd(data, at, 4)
+        if next == 0 { break }
+        at += next
+    }
+    n
+}
+
+pub fn file_there(path: str) -> bool needs { Kernel } {
+    let w = std.sys.to_win32_wide_path(path)
+    Kernel.attributes(w.view_of()) != 0xFFFFFFFFu32
+}
+
+/// System32, or the Windows folder itself.
+pub fn windows_folder(system32: bool) -> str needs { Kernel } {
+    let out: Vec<u16> = []
+    for _ in 0..300u64 { out.push(0u16) }
+    let n: u64 = if system32 { Kernel.system_dir(mut out.view_of_mut(), 299u32).to_u64() } else { Kernel.windows_dir(mut out.view_of_mut(), 299u32).to_u64() }
+    from_wide(out.view_of()[0..std.num.min(n, 299u64)])
+}
+
+/// Leaves the folder the user's file came from: nothing there is found by name after this.
+/// Make every path of the user absolute before calling it.
+pub fn leave_current_folder() needs { Kernel } {
+    let w = wide(windows_folder(true))
+    let _ = Kernel.set_current_dir(w.view_of())
+}

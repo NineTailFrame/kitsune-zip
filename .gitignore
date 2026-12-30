@@ -1,0 +1,9 @@
+/build/
+/out/
+/tests/work/
+__pycache__/
+*.pyc
+*.exe
+*.zip
+*.pdb
+.blood/

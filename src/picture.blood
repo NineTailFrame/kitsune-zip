@@ -1,0 +1,176 @@
+/// The progress picture (a fox in a zip bag whose 20 stitches fill up), only with `--window`.
+/// Nothing here runs or loads in the command line version; if anything fails the text bar is all
+/// there is. The pictures are bitmap resources added to the program by tools/finish.py.
+namespace packer
+
+pub shareable extern service Gui {
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn no_input_method(thread: u32) -> i32 = "ImmDisableIME"
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn load_image(instance: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn send(window: u64, message: u32, a: u64, b: u64) -> u64 = "SendMessageW"
+    fn peek(@ptr mut message: [u8], window: u64, low: u32, high: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn translate(@ptr message: [u8]) -> i32 = "TranslateMessage"
+    fn dispatch(@ptr message: [u8]) -> u64 = "DispatchMessageW"
+    fn is_window(window: u64) -> i32 = "IsWindow"
+    fn destroy(window: u64) -> i32 = "DestroyWindow"
+    fn show(window: u64, how: i32) -> i32 = "ShowWindow"
+    fn invalidate(window: u64, @ptr rect: [i32], erase: i32) -> i32 = "InvalidateRect"
+    fn dpi_aware(context: u64) -> u64 = "SetThreadDpiAwarenessContext"
+    fn system_dpi() -> u32 = "GetDpiForSystem"
+    fn frame_rect(@ptr mut rect: [i32], style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi"
+    fn metric(index: i32) -> i32 = "GetSystemMetrics"
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn delete_object(object: u64) -> i32 = "DeleteObject"
+    fn brush(colour: u32) -> u64 = "CreateSolidBrush"
+    fn fill(dc: u64, @ptr rect: [i32], brush: u64) -> i32 = "FillRect"
+    fn registry(key: u64, @ptr sub: [u16], @ptr value: [u16], flags: u32, kind: u64, mut data: u32, mut size: u32) -> i32 = "RegGetValueW"
+}
+
+pub const AWAKE: u64 = 0
+pub const ASLEEP: u64 = 1
+pub const STOPPED: u64 = 2
+const STITCHES: u64 = 20
+
+const FILLED: u32 = 0x003DC8FF
+const EMPTY: u32 = 0x00504A17
+const ALIVE: u32 = 0x00458BA0
+
+pub struct Picture {
+    window: u64
+    child: u64
+    bitmap: u64
+    scale: u64
+    theme: u64
+    state: u64
+    filled: u64
+    lit: bool
+}
+
+/// Where stitch `i` sits at display scale number `scale` (100, 125, 150, 200 %): x, y, w, h, corner.
+fn stitch(scale: u64, i: u64) -> (i32, i32, i32, i32, i32) {
+    let n = i.to_i32()
+    if scale == 0 { (35i32 + 12i32 * n, 262i32, 9i32, 7i32, 1i32) }
+    else if scale == 1 { (44i32 + 15i32 * n, 328i32, 11i32, 9i32, 1i32) }
+    else if scale == 2 { (53i32 + 18i32 * n, 393i32, 14i32, 10i32, 1i32) }
+    else { (70i32 + 24i32 * n, 524i32, 18i32, 14i32, 2i32) }
+}
+
+fn size_of(scale: u64) -> (i32, i32) {
+    if scale == 0 { (320i32, 296i32) } else if scale == 1 { (400i32, 370i32) } else if scale == 2 { (480i32, 444i32) } else { (640i32, 592i32) }
+}
+
+fn dark_theme() -> u64 needs { Gui, Kernel } {
+    let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let value = wide("AppsUseLightTheme")
+    let data = 1u32
+    let size = 4u32
+    let got = Gui.registry(0xFFFFFFFF80000001u64, sub.view_of(), value.view_of(), 0x10u32, 0u64, mut data, mut size)
+    if got == 0i32 && data == 0u32 { 1u64 } else { 0u64 }
+}
+
+/// Colours stitch `i` in the bitmap itself, so repainting always shows the right thing.
+fn paint(p: Picture, i: u64, colour: u32) needs { Gui } {
+    if p.bitmap == 0 || i >= STITCHES { return }
+    let dc = Gui.memory_dc(0u64)
+    if dc == 0 { return }
+    let old = Gui.select(dc, p.bitmap)
+    let brush = Gui.brush(colour)
+    let (x, y, w, h, c) = stitch(p.scale, i)
+    let wide_part: [i32; 4] = [x + c, y, x + w - c, y + h]
+    let tall_part: [i32; 4] = [x, y + c, x + w, y + h - c]
+    let _ = Gui.fill(dc, wide_part, brush)
+    let _ = Gui.fill(dc, tall_part, brush)
+    let _ = Gui.select(dc, old)
+    let _ = Gui.delete_object(brush)
+    let _ = Gui.delete_dc(dc)
+    let whole: [i32; 4] = [x, y, x + w, y + h]
+    let _ = Gui.invalidate(p.child, whole, 0i32)
+}
+
+/// Loads the picture of a state in place of the current one and fills its stitches again.
+pub fn Picture.show(mut p: Picture, state: u64) needs { Gui } {
+    if p.window == 0 || (state == p.state && p.bitmap != 0) { return }
+    let id = 100u64 + p.scale * 100 + p.theme * 10 + state
+    let bitmap = Gui.load_image(Gui.module(0u64), id, 0u32, 0i32, 0i32, 0u32)
+    if bitmap == 0 { return }
+    let old = p.bitmap
+    p.bitmap = bitmap
+    p.state = state
+    for i in 0..p.filled { paint(p, i, FILLED) }
+    let _ = Gui.send(p.child, 0x0172u32, 0u64, bitmap)
+    if old != 0 { let _ = Gui.delete_object(old) }
+}
+
+/// Opens the window; on any failure the result has `window` 0 and every call on it does nothing.
+pub fn open_picture(state: u64) -> Picture needs { Gui, Kernel } {
+    // a picture takes no typing: without this Windows loads the input method machinery for it
+    let _ = Gui.no_input_method(0u32)
+    let _ = Gui.dpi_aware(0xFFFFFFFFFFFFFFFCu64)
+    let dpi = Gui.system_dpi()
+    let scale: u64 = if dpi <= 108u32 { 0u64 } else if dpi <= 132u32 { 1u64 } else if dpi <= 168u32 { 2u64 } else { 3u64 }
+    let p = Picture { window: 0u64, child: 0u64, bitmap: 0u64, scale: scale, theme: dark_theme(), state: state, filled: 0u64, lit: false }
+    let (w, h) = size_of(scale)
+    let class = wide("STATIC")
+    let title = wide("Kitsune Zip")
+    // caption, close and minimise buttons
+    let style: u32 = 0x00CA0000
+    let frame: [i32; 4] = [0i32, 0i32, w, h]
+    let _ = Gui.frame_rect(mut frame, style, 0i32, 0u32, dpi)
+    let full_w = frame[2] - frame[0]
+    let full_h = frame[3] - frame[1]
+    let x = std.num.max((Gui.metric(0i32) - full_w) / 2i32, 0i32)
+    let y = std.num.max((Gui.metric(1i32) - full_h) / 2i32, 0i32)
+    p.window = Gui.create_window(0u32, class.view_of(), title.view_of(), style | 0x10000000u32, x, y, full_w, full_h, 0u64, 0u64, Gui.module(0u64), 0u64)
+    if p.window == 0 { return p }
+    let empty = wide("")
+    // child, visible, shows a bitmap
+    p.child = Gui.create_window(0u32, class.view_of(), empty.view_of(), 0x5000000Eu32, 0i32, 0i32, w, h, p.window, 0u64, Gui.module(0u64), 0u64)
+    p.show(state)
+    if p.bitmap == 0 {
+        let _ = Gui.destroy(p.window)
+        p.window = 0u64
+    }
+    p
+}
+
+/// `percent` of the whole job; `blink` flips about once a second while work runs. Only the
+/// stitches that change are drawn.
+pub fn Picture.progress(mut p: Picture, percent: u64, blink: bool) needs { Gui } {
+    if p.window == 0 { return }
+    let filled = std.num.min(percent, 100u64) * STITCHES / 100
+    if filled > p.filled {
+        for i in p.filled..filled { paint(p, i, FILLED) }
+        p.filled = filled
+        p.lit = false
+    }
+    if blink != p.lit {
+        p.lit = blink
+        paint(p, p.filled, if blink { ALIVE } else { EMPTY })
+    }
+}
+
+/// Keeps the window answering; call often, from the thread that opened it.
+pub fn Picture.pump(mut p: Picture) needs { Gui } {
+    if p.window == 0 { return }
+    let message: [u8; 48] = [0u8; 48]
+    while Gui.peek(mut message, 0u64, 0u32, 0u32, 1u32) != 0i32 {
+        let _ = Gui.translate(message)
+        let _ = Gui.dispatch(message)
+    }
+    // closed by the user: the work goes on
+    if Gui.is_window(p.window) == 0i32 { p.window = 0u64 }
+}
+
+pub fn Picture.close(mut p: Picture) needs { Gui } {
+    if p.window != 0 { let _ = Gui.destroy(p.window) }
+    if p.bitmap != 0 { let _ = Gui.delete_object(p.bitmap) }
+    p.window = 0u64
+    p.bitmap = 0u64
+}
+
+pub fn show_window(window: u64) needs { Gui } {
+    let _ = Gui.show(window, 5i32)
+}

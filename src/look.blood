@@ -1,0 +1,342 @@
+/// The "look inside" window: a virtual list of one folder of the archive, a filter and a few
+/// buttons. Nothing is read from the files themselves until a button is pressed, and unpacking and
+/// testing run as a second copy of this program, with all its checks.
+namespace packer
+
+pub shareable extern service Look {
+    fn set_proc(window: u64, index: i32, proc: (u64, u32, u64, i64) -> i64) -> u64 = "SetWindowLongPtrW"
+    fn def_proc(window: u64, message: u32, a: u64, b: i64) -> i64 = "DefWindowProcW"
+    fn set_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrA"
+    fn data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn copy_in(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory"
+    fn copy_out(to: u64, @ptr from: [u16], n: u64) = "RtlCopyMemory"
+    fn post_quit(code: i32) = "PostQuitMessage"
+    fn get_message(@ptr mut message: [u8], window: u64, low: u32, high: u32) -> i32 = "GetMessageW"
+    fn dialog_message(window: u64, @ptr mut message: [u8]) -> i32 = "IsDialogMessageW"
+    fn move_window(window: u64, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32 = "MoveWindow"
+    fn client_rect(window: u64, @ptr mut rect: [i32]) -> i32 = "GetClientRect"
+    fn set_text(window: u64, @ptr text: [u16]) -> i32 = "SetWindowTextW"
+    fn get_text(window: u64, @ptr mut text: [u16], room: i32) -> i32 = "GetWindowTextW"
+    fn set_focus(window: u64) -> u64 = "SetFocus"
+    fn focus() -> u64 = "GetFocus"
+    fn font(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn colour_brush(index: i32) -> u64 = "GetSysColorBrush"
+    fn fill_rect(dc: u64, @ptr rect: [i32], brush: u64) -> i32 = "FillRect"
+    fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn controls(@ptr init: [u32]) -> i32 = "InitCommonControlsEx"
+    fn shell(owner: u64, @ptr verb: [u16], @ptr file: [u16], @ptr arguments: [u16], @ptr folder: [u16], show: i32) -> u64 = "ShellExecuteW"
+    fn own_path(module: u64, @ptr mut path: [u16], room: u32) -> u32 = "GetModuleFileNameW"
+    fn free_console() -> i32 = "FreeConsole"
+    fn create_process(@ptr app: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, folder: u64, @ptr startup: [u8], @ptr mut info: [u8]) -> i32 = "CreateProcessW"
+    fn create_shared(@ptr path: [u16], access: u32, share: u32, @ptr security: [u8], how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    fn set_timer(window: u64, id: u64, milliseconds: u32, callback: u64) -> u64 = "SetTimer"
+    fn kill_timer(window: u64, id: u64) -> i32 = "KillTimer"
+    fn sleep(milliseconds: u32) = "Sleep"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn icon(module: u64, id: u64) -> u64 = "LoadIconW"
+    fn send_text(window: u64, message: u32, a: u64, @ptr text: [u16]) -> u64 = "SendMessageA"
+    fn send_column(window: u64, message: u32, a: u64, @ptr column: [u8]) -> u64 = "SendMessageW"
+    /// memmove of nothing: gives back the address of a buffer
+    fn address(@ptr to: [u16], @ptr from: [u16], n: u64) -> u64 = "memmove"
+}
+
+const ACT_UP: u64 = 101
+const ACT_ALL: u64 = 102
+const ACT_SELECTED: u64 = 103
+const ACT_TEST: u64 = 104
+const ACT_ABOUT: u64 = 105
+const ACT_UPDATE: u64 = 106
+const ACT_STOP: u64 = 107
+const ACT_FILTER: u64 = 200
+const ACT_OPEN: u64 = 400
+const ACT_SORT: u64 = 500
+
+pub struct Row {
+    /// what the first column shows
+    name: str
+    sort: str
+    size: u64
+    /// changed time, already moved into local time
+    when: i64
+    is_dir: bool
+    /// an entry of the archive; for a folder the first one below it
+    entry: u64
+    /// for a folder: how much of that entry's name is the folder
+    plen: u64
+}
+
+/// What the window procedure needs.
+pub struct Shared {
+    rows: Vec<Row>
+    main: u64
+    list: u64
+    up: u64
+    path: u64
+    edit: u64
+    all: u64
+    selected: u64
+    check: u64
+    about: u64
+    update: u64
+    status: u64
+    stop: u64
+    scale: u64
+    action: u64
+    arg: u64
+}
+
+fn number(d: [u8], at: u64, len: u64) -> u64 { rd(d, at, len) }
+
+/// "12 345 678" reads better than a long row of digits.
+fn grouped(n: u64) -> str {
+    let s = "$n"
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        if i > 0 && (b.len() - i) % 3 == 0 { out.push(' ') }
+        out.push(b[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+fn date_text(local_ns: i64) -> str {
+    let d = std.time.at_offset(std.time.Timestamp { ns: local_ns }, 0i64)
+    "${d.date.year}-${two_digits(d.date.month.to_u64())}-${two_digits(d.date.day.to_u64())} ${two_digits(d.time.hour.to_u64())}:${two_digits(d.time.minute.to_u64())}"
+}
+
+/// Places the controls; sizes follow the display scale.
+fn arrange(main: u64, list: u64, up: u64, path: u64, edit: u64, all: u64, selected: u64, check: u64, about: u64, update: u64, status: u64, stop: u64, scale: u64) needs { Look } {
+    let r: [i32; 4] = [0i32; 4]
+    let _ = Look.client_rect(main, mut r)
+    let w = r[2]
+    let h = r[3]
+    let s = scale.to_i32()
+    let gap = 8i32 * s / 100i32
+    let line = 26i32 * s / 100i32
+    let button = 118i32 * s / 100i32
+    let filter = 190i32 * s / 100i32
+    let small = 56i32 * s / 100i32
+    let _ = Look.move_window(up, gap, gap, small, line, 1i32)
+    let _ = Look.move_window(path, gap * 2i32 + small, gap + 4i32 * s / 100i32, std.num.max(w - filter - small - gap * 4i32, 10i32), line, 1i32)
+    let _ = Look.move_window(edit, w - filter - gap, gap, filter, line, 1i32)
+    let top = gap * 2i32 + line
+    let bottom = line * 2i32 + gap * 3i32
+    let _ = Look.move_window(list, 0i32, top, w, std.num.max(h - top - bottom, 20i32), 1i32)
+    let y = h - line * 2i32 - gap * 2i32
+    let _ = Look.move_window(all, gap, y, button, line, 1i32)
+    let _ = Look.move_window(selected, gap * 2i32 + button, y, button + 30i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(check, gap * 3i32 + button * 2i32 + 30i32 * s / 100i32, y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(about, std.num.max(w - small - 20i32 * s / 100i32 - gap, 0i32), y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(update, std.num.max(w - (small + 20i32 * s / 100i32) * 2i32 - gap * 2i32, 0i32), y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(stop, gap * 4i32 + button * 2i32 + 30i32 * s / 100i32 + small + 20i32 * s / 100i32, y, small + 20i32 * s / 100i32, line, 1i32)
+    let _ = Look.move_window(status, gap, y + line + gap, w - gap * 2i32, line, 1i32)
+}
+
+/// One cell of the virtual list, written where the list asks for it.
+fn fill_cell(info: u64, shared: Shared) needs { Look, Kernel } {
+    let d: [u8; 64] = [0u8; 64]
+    Look.copy_in(mut d, info, 64u64)
+    if (number(d, 24, 4) & 1) == 0 { return }
+    let item = number(d, 28, 4)
+    let column = number(d, 32, 4)
+    let to = number(d, 48, 8)
+    let room = number(d, 56, 4)
+    if item >= shared.rows.len() || room == 0 || to == 0 { return }
+    let text: str = if column == 0 {
+        shared.rows[item].name.clone()
+    } else if column == 1 {
+        grouped(shared.rows[item].size)
+    } else {
+        date_text(shared.rows[item].when)
+    }
+    let w = wide(text)
+    let n = std.num.min(w.len() - 1, room - 1)
+    let cut: Vec<u16> = []
+    for i in 0..n { cut.push(w[i]) }
+    cut.push(0u16)
+    Look.copy_out(to, cut.view_of(), (n + 1) * 2)
+}
+
+@c_fn("kz_look_proc")
+fn look_proc(window: u64, message: u32, a: u64, b: i64) -> i64 needs { Gui, Look, Kernel } {
+    if message == 0x0002u32 || message == 0x0010u32 {
+        Look.post_quit(0i32)
+        return 0i64
+    }
+    let handle = Look.data(window, -21i32)
+    if handle != 0 && (message == 0x004Eu32 || message == 0x0111u32 || message == 0x0005u32 || message == 0x0014u32) {
+        if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+            if message == 0x0005u32 {
+                let (main, list, up, path, edit, all, selected, check, about, update, status, scale) = (s.main, s.list, s.up, s.path, s.edit, s.all, s.selected, s.check, s.about, s.update, s.status, s.scale)
+                let stop = s.stop
+                let _ = std.hot.try_box_put<Shared>(handle, move s)
+                arrange(main, list, up, path, edit, all, selected, check, about, update, status, stop, scale)
+                return 0i64
+            }
+            if message == 0x0014u32 {
+                let r: [i32; 4] = [0i32; 4]
+                let _ = Look.client_rect(window, mut r)
+                let _ = Look.fill_rect(a, r, Look.colour_brush(15i32))
+                let _ = std.hot.try_box_put<Shared>(handle, move s)
+                return 1i64
+            }
+            if message == 0x0111u32 {
+                let id = a & 0xFFFF
+                let code = (a >> 16) & 0xFFFF
+                if id == 110 && code == 0x300 { s.action = ACT_FILTER }
+                if code == 0 && ((id >= 101 && id <= 107) || id == 1 || id == 2) { s.action = id }
+            } else {
+                let head: [u8; 40] = [0u8; 40]
+                let at = b.to_u64()
+                Look.copy_in(mut head, at, 24u64)
+                let code = number(head, 16, 4)
+                if code == 0xFFFFFF4F {
+                    fill_cell(at, s)
+                } else if code == 0xFFFFFF94 {
+                    Look.copy_in(mut head, at, 32u64)
+                    s.action = ACT_SORT
+                    s.arg = number(head, 28, 4)
+                } else if code == 0xFFFFFFFD && number(head, 0, 8) == s.list {
+                    Look.copy_in(mut head, at, 28u64)
+                    s.action = ACT_OPEN
+                    s.arg = number(head, 24, 4)
+                } else if code == 0xFFFFFF65 {
+                    Look.copy_in(mut head, at, 26u64)
+                    if number(head, 24, 2) == 8 { s.action = ACT_UP }
+                }
+            }
+            let _ = std.hot.try_box_put<Shared>(handle, move s)
+            return 0i64
+        }
+    }
+    Look.def_proc(window, message, a, b)
+}
+
+/// The rows of one folder (or, with a filter, every match below it).
+pub fn make_rows(entries: Vec<Entry>, offsets: Vec<i64>, prefix: str, filter: str, column: u64, down: bool) -> Vec<Row> needs { Kernel } {
+    let rows: Vec<Row> = []
+    let folders: std.Map<str, u64> = std.Map.new()
+    let p: [u8] = prefix
+    let want = upper_name(filter)
+    for i in 0..entries.len() {
+        if entries[i].name == ROOT { continue }
+        let name: [u8] = entries[i].name
+        // names that would leave the folder are listed at the top only
+        let unsafe_name = entries[i].why != "" && !refused_kind(entries[i].why)
+        if unsafe_name {
+            if prefix == "" && (want == "" || std.text.contains(upper_name(entries[i].name), want)) {
+                rows.push(Row { name: "${printable(shortened(entries[i].name))}   [cannot be unpacked: ${entries[i].why}]", sort: upper_name(shortened(entries[i].name)), size: entries[i].usize_, when: entries[i].mtime + offsets[i], is_dir: false, entry: i, plen: 0u64 })
+            }
+            continue
+        }
+        let inside = under(entries[i].name, prefix)
+        if prefix != "" && (inside == 0 || inside >= name.len()) { continue }
+        let rest = std.text.from_utf8_lossy(name[inside..name.len()])
+        let rb: [u8] = rest
+        let slash = 0u64
+        while slash < rb.len() && rb[slash] != '/' { slash += 1 }
+        if slash < rb.len() && want == "" {
+            let folder = std.text.from_utf8_lossy(rb[0..slash])
+            let key = upper_name(folder)
+            let size: u64 = entries[i].usize_
+            let known: u64 = folders.get(key.clone()) catch { _ => rows.len() }
+            if known < rows.len() {
+                rows[known].size += size
+            } else {
+                folders.insert(key.clone(), rows.len())
+                rows.push(Row { name: "${printable(shortened(folder))}\\", sort: key, size: size, when: entries[i].mtime + offsets[i], is_dir: true, entry: i, plen: inside + slash + 1 })
+            }
+        } else if !entries[i].is_dir {
+            if want != "" && !std.text.contains(upper_name(rest), want) { continue }
+            let shown: str = printable(shortened(squeezed(rest)))
+            if hidden_direction(entries[i].name) || padded(entries[i].name) { shown = "$shown   (really ${real_ending(entries[i].name)})" }
+            if entries[i].why != "" { shown = "$shown   [cannot be unpacked: ${entries[i].why}]" }
+            rows.push(Row { name: shown, sort: upper_name(rest), size: entries[i].usize_, when: entries[i].mtime + offsets[i], is_dir: false, entry: i, plen: 0u64 })
+        }
+    }
+    if column == 1 {
+        rows.sort_by_key({ r => r.size })
+    } else if column == 2 {
+        rows.sort_by_key({ r => r.when })
+    } else {
+        rows.sort_by_key({ r => r.sort.clone() })
+    }
+    if down { rows.reverse() }
+    // folders stay on top whatever the order
+    rows.sort_by_key({ r => if r.is_dir { 0u64 } else { 1u64 } })
+    rows
+}
+
+/// The chosen rows as a short text: entry numbers, ranges "3-9", and "fN:len" for a folder.
+pub fn selection_spec(mut numbers: Vec<u64>, folders: Vec<(u64, u64)>) -> str {
+    let parts: Vec<str> = []
+    for f in folders {
+        let (entry, plen) = f
+        parts.push("f$entry:$plen")
+    }
+    numbers.sort_by_key({ n => n })
+    let i: u64 = 0
+    while i < numbers.len() {
+        let j = i
+        while j + 1 < numbers.len() && numbers[j + 1] == numbers[j] + 1 { j += 1 }
+        parts.push(if j == i { "${numbers[i]}" } else { "${numbers[i]}-${numbers[j]}" })
+        i = j + 1
+    }
+    std.text.join(parts, ",")
+}
+
+/// Which of `count` entries a selection names; fails on anything odd.
+pub fn chosen(entries: Vec<Entry>, spec: str) -> Vec<bool> needs { Kernel } fails { Bad } {
+    let folders: std.Set<str> = std.Set.new()
+    let take: Vec<bool> = []
+    for _ in 0..entries.len() { take.push(false) }
+    for part in std.text.split(spec, ",") {
+        let b: [u8] = part
+        if b.len() > 0 && b[0] == 'f' {
+            let colon = 0u64
+            while colon < b.len() && b[colon] != ':' { colon += 1 }
+            if colon >= b.len() { fail Bad { why: "bad selection" } }
+            let e = whole_number(std.text.from_utf8_lossy(b[1..colon]))?
+            let plen = whole_number(std.text.from_utf8_lossy(b[colon + 1..b.len()]))?
+            if e >= entries.len() { fail Bad { why: "bad selection" } }
+            let first: [u8] = entries[e].name
+            if plen > first.len() || plen == 0 || first[plen - 1] != '/' { fail Bad { why: "bad selection" } }
+            folders.insert(key_of(std.text.from_utf8_lossy(first[0..plen])))
+        } else {
+            let dash = 0u64
+            while dash < b.len() && b[dash] != '-' { dash += 1 }
+            let from = whole_number(std.text.from_utf8_lossy(b[0..dash]))?
+            let to = if dash < b.len() { whole_number(std.text.from_utf8_lossy(b[dash + 1..b.len()]))? } else { from }
+            if from > to || to >= entries.len() { fail Bad { why: "bad selection" } }
+            for i in from..to + 1 { take[i] = true }
+        }
+    }
+    // a folder means everything in it, however its name is spelled there; whatever cannot be
+    // unpacked then refuses the selection instead of being left out
+    if folders.len() > 0 {
+        for i in 0..entries.len() {
+            if take[i] { continue }
+            let b: [u8] = entries[i].name
+            for at in 0..b.len() {
+                if b[at] == '/' && folders.contains(key_of(std.text.from_utf8_lossy(b[0..at + 1]))) {
+                    take[i] = true
+                    break
+                }
+            }
+        }
+    }
+    take
+}
+
+fn whole_number(s: str) -> u64 fails { Bad } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => { fail Bad { why: "bad selection" } },
+    }
+}

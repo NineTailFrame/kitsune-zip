@@ -1,0 +1,17 @@
+namespace packer
+
+test "separately packed blocks join into one stream" {
+    for level in [0u8, 1u8, 6u8, 9u8] {
+        let text: Vec<u8> = []
+        for i in 0..200000u64 { text.push(((i * i + i / 7) % 26 + 97).to_u8()) }
+        let joined: Vec<u8> = []
+        for part in 0..3u64 {
+            let z = std.compress.deflate.deflate_level(text.view_of(), level)
+            assert make_joinable(mut z, part == 2)
+            joined.push_bytes(z.view_of())
+        }
+        let back = std.compress.deflate.inflate_raw(joined.view_of(), 1_000_000) catch { _ => [] }
+        assert back.len() == 600000
+        for i in 0..600000u64 { assert back[i] == text[i % 200000] }
+    }
+}

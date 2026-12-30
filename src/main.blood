@@ -1,0 +1,260 @@
+/// Kitsune Zip: zip pack / unpack / test / list.
+namespace packer
+
+pub struct Bad { pub why: str }
+
+pub const CHUNK: u64 = 1_048_576
+/// the last line of a second copy: without it, some of what it said is missing
+pub const LAST_LINE: str = "(end of messages)"
+
+pub struct Opts {
+    threads: u64 = 6
+    level: u8 = 6u8
+    quiet: bool = false
+    verify: bool = true
+    force: bool = false
+    with_folder: bool = false
+    free: Option<u64> = .None
+    free_fails: bool = false
+    fail_times: bool = false
+    fail_at: u64 = 0
+    no_streams: bool = false
+    window: bool = false
+    allow_large: bool = false
+    large_limit: u64 = 1_000_000_000
+    /// a selection from the look-inside window
+    only: str = ""
+    peek: bool = false
+    /// a job of the look-inside window: no console to read or write, questions are boxes
+    boxes: bool = false
+    /// tests: a local pretend update server, and do not open Explorer or a browser
+    update_port: u64 = 0
+    no_shell: bool = false
+    /// tests: display scale in percent instead of the real one
+    scale: u64 = 0
+    /// jobs of the look window: the event that ends them, and the mark the archive must still have
+    stop_event: u64 = 0
+    expect: str = ""
+}
+
+fn usage() -> str {
+    "Kitsune Zip\n  kitsunezip pack OUT.zip SOURCE... [--with-folder] [--level 0..9] [--no-verify] [--force-space]\n  kitsunezip pack-here SOURCE...    (names the zip itself, beside the source)\n  kitsunezip unpack IN.zip NEWFOLDER [--force-space] [--allow-large]\n  kitsunezip unpack-here IN.zip     (new folder beside the zip)\n  kitsunezip test IN.zip\n  kitsunezip list IN.zip\n  kitsunezip view IN.zip            (look inside, in a window)\n  kitsunezip version | update\n  Or drop files and folders on kitsunezip.exe to pack them, or one zip to look inside it.\nall:  [--threads 1..32] [--quiet] [--window] [--] (end of options)\nexit: 0 ok, 1 failed, 2 bad command, 3 packed but links skipped, 4 ARCHIVE INCOMPLETE, 5 unpacked or tested, but read the warning, 130 stopped"
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${printable(text)}\n") catch { _ => () }
+}
+
+/// One line of text that cannot steer the terminal: control characters and direction overrides
+/// (in names and comments out of an archive) become '?'.
+pub fn printable(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let c1 = c == 0xC2u8 && i + 1 < b.len() && b[i + 1] < 0xA0u8
+        let alm = c == 0xD8u8 && i + 1 < b.len() && b[i + 1] == 0x9Cu8
+        let bidi = c == 0xE2u8 && i + 2 < b.len() && ((b[i + 1] == 0x80u8 && ((b[i + 2] >= 0xA8u8 && b[i + 2] <= 0xAEu8) || b[i + 2] == 0x8Eu8 || b[i + 2] == 0x8Fu8)) || (b[i + 1] == 0x81u8 && b[i + 2] >= 0xA6u8 && b[i + 2] <= 0xA9u8))
+        if c < 32u8 || c == 127u8 || c1 || alm || bidi {
+            out.push('?')
+            i += if bidi { 3u64 } else if c1 || alm { 2u64 } else { 1u64 }
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn command(pos: Vec<str>, o: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Kernel, Gui, Look, Web } {
+    if pos.len() == 0 { put("${usage()}\n"); return 2u8 }
+    let rest: Vec<str> = []
+    for i in 1..pos.len() { rest.push(pos[i].clone()) }
+    if pos[0] == "pack" && pos.len() >= 3 {
+        let sources: Vec<str> = []
+        for i in 2..pos.len() { sources.push(pos[i].clone()) }
+        return pack(pos[1], sources, o)
+    }
+    if pos[0] == "pack-here" && rest.len() > 0 {
+        let here = o.clone()
+        here.with_folder = true
+        return pack("", rest, here)
+    }
+    if pos.len() == 3 && pos[0] == "unpack" { return unpack(pos[1], pos[2], o) }
+    if pos.len() == 2 && pos[0] == "unpack-here" { return unpack(pos[1], "", o) }
+    if pos.len() == 2 && pos[0] == "test" { return test_archive(pos[1], o) }
+    if pos.len() == 2 && pos[0] == "list" { return list_archive(pos[1]) }
+    if pos.len() == 2 && pos[0] == "view" { return look_inside(pos[1], o) }
+    if pos.len() == 3 && (pos[0] == "unpack-some" || pos[0] == "peek") {
+        let some = o.clone()
+        some.only = pos[2].clone()
+        some.peek = pos[0] == "peek"
+        return unpack(pos[1], "", some)
+    }
+    if pos.len() == 1 && pos[0] == "version" { say("Kitsune Zip $VERSION"); return 0u8 }
+    if pos.len() == 1 && pos[0] == "update" {
+        let (text, available) = check_update(o)
+        say(text)
+        // the look window asks in a second copy and learns from the exit code whether to offer the page
+        return if available && o.boxes { 7u8 } else { 0u8 }
+    }
+    put("${usage()}\n")
+    2u8
+}
+
+/// `"D:\"` reaches a program as `D:"` (Windows quoting); no file name can hold a quote.
+fn quoted_root(arg: str) -> str {
+    let b: [u8] = arg
+    if b.len() == 0 || b[b.len() - 1] != '"' { return arg.clone() }
+    let head = std.text.from_utf8_lossy(b[0..b.len() - 1])
+    "$head\\"
+}
+
+fn run(args: Vec<str>, base: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Kernel, Gui, Look, Web } {
+    let pos: Vec<str> = []
+    let o = base.clone()
+    let i: u64 = 0
+    let window = false
+    let code: u8 = 2u8
+    let bad = false
+    let options_over = false
+    while i < args.len() {
+        if options_over {
+            pos.push(quoted_root(args[i]))
+            i += 1
+            continue
+        }
+        if args[i] == "--" {
+            options_over = true
+            i += 1
+            continue
+        }
+        if args[i] == "--threads" || args[i] == "--level" {
+            if i + 1 >= args.len() {
+                say("${args[i]} needs a number")
+                bad = true
+                break
+            }
+            let v: u64 = std.num.parse_u64(args[i + 1]) catch { _ => 1000u64 }
+            if args[i] == "--threads" {
+                if v < 1 || v > 32 { say("--threads must be 1..32"); bad = true; break }
+                o.threads = v
+            } else {
+                if v > 9 { say("--level must be 0..9"); bad = true; break }
+                o.level = v.to_u8()
+            }
+            i += 2
+            continue
+        }
+        if (args[i] == "--stop-event" || args[i] == "--expect") && i + 1 < args.len() {
+            if args[i] == "--expect" { o.expect = args[i + 1].clone() } else { o.stop_event = std.num.parse_u64(args[i + 1]) catch { _ => 0u64 } }
+            i += 2
+            continue
+        }
+        if args[i] == "--window" {
+            window = true
+        } else if args[i] == "--boxes" {
+            o.boxes = true
+            window = true
+        } else if args[i] == "--quiet" {
+            o.quiet = true
+        } else if args[i] == "--no-verify" {
+            o.verify = false
+        } else if args[i] == "--allow-large" {
+            o.allow_large = true
+        } else if args[i] == "--force-space" {
+            o.force = true
+        } else if args[i] == "--with-folder" {
+            o.with_folder = true
+        } else if std.text.starts_with(args[i], "--") {
+            say("unknown option ${args[i]}")
+            bad = true
+            break
+        } else {
+            pos.push(quoted_root(args[i]))
+        }
+        i += 1
+    }
+    // files dropped on the program: no command word, only things that exist
+    if pos.len() > 0 && !is_command(pos[0]) && own_window() && all_there(pos) {
+        window = pos.len() != 1 || !std.text.ends_with(std.text.upper(pos[0]), ".ZIP")
+        let dropped: Vec<str> = [if pos.len() == 1 && !is_folder(pos[0]) && std.text.ends_with(std.text.upper(pos[0]), ".ZIP") { "view" } else { "pack-here" }]
+        for p in pos { dropped.push(p.clone()) }
+        pos = dropped
+    }
+    // one .zip and no console at all (the windowed program): look inside
+    if pos.len() == 1 && !is_command(pos[0]) && no_console() && std.text.ends_with(std.text.upper(pos[0]), ".ZIP") {
+        let opened: Vec<str> = ["view", pos[0].clone()]
+        pos = opened
+    }
+    // the windowed program with nothing it can do would end without a word
+    if no_console() && !o.boxes && (pos.len() == 0 || !is_command(pos[0])) {
+        let _ = say_box(0u64, "Kitsune Zip (this program opens zips to look inside).\n\nDrop one .zip on it, or right-click a .zip and choose \"Look inside with Kitsune Zip\".\nTo pack files or folders, drag them onto kitsunezip.exe.", 0x40u32)
+        return 2u8
+    }
+    if args.len() == 0 && own_window() { window = true }
+    // --window also wants the whole command line read, even after a mistake
+    for a in args {
+        if a == "--window" { window = true }
+    }
+    o.window = window
+    // the right-click menu: this program has no text window, so boxes tell what it would have shown
+    if window && !bad && !o.boxes && pos.len() > 0 && no_console() {
+        for job in ["pack", "pack-here", "unpack", "unpack-here", "test"] {
+            if pos[0] == job { return menu_job(args, job == "test") }
+        }
+    }
+    if !bad { code = command(pos, o) }
+    if o.boxes { say(LAST_LINE) }
+    // after a good job the countdown already happened beside the picture
+    let waited = code == 0u8 && pos.len() > 0 && is_command(pos[0]) && pos[0] != "list" && pos[0] != "version" && pos[0] != "update"
+    if window && !waited && !o.boxes && !(pos.len() > 0 && pos[0] == "view") { close_window(code) }
+    code
+}
+
+fn is_command(word: str) -> bool {
+    for c in ["pack", "pack-here", "unpack", "unpack-here", "test", "list", "view", "unpack-some", "peek", "version", "update"] {
+        if word == c { return true }
+    }
+    false
+}
+
+fn all_there(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    for p in paths {
+        if !there(p) { return false }
+    }
+    true
+}
+
+/// All well: the window goes away by itself. Anything else waits to be read.
+fn close_window(code: u8) needs { std.sys.Stdio, std.tasks.Tasks } {
+    if code == 0u8 {
+        say("done, this window closes in 3 seconds")
+        std.tasks.sleep(std.time.millis(3000)) catch { _ => () }
+    } else {
+        say("")
+        say("Read the message above, then press Enter to close.")
+        let line = std.bytes.Bytes.with_capacity(16u64)
+        let _ = try {
+            std.sys.Stdio.read_in(mut line)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    provide { Kernel, Gui, Look, Web } {
+        provide { std.tasks.PoolTasks } {
+            // before anything else: a DLL put beside the program is never picked up
+            let _ = Kernel.set_dll_dirs(0x800u32)
+            short_tmp()
+            let o = test_hooks(Opts {})
+            let page: u32 = if std.sys.Stdio.is_tty(1i32) { utf8_console() } else { 0u32 }
+            let code = run(std.os.args(), o)
+            restore_console(page)
+            code
+        }
+    }
+}

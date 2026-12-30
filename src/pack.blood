@@ -1,0 +1,874 @@
+/// Writing archives.
+namespace packer
+
+pub struct Item {
+    full: str
+    name: str
+    is_dir: bool
+    size: u64
+    mtime: i64
+    /// where the file should really be once opened; empty when the drive cannot say
+    real: str
+}
+
+pub struct Unit {
+    item: u64
+    offset: u64
+    len: u64
+    single: bool
+    last: bool
+}
+
+pub struct Piece {
+    data: Vec<u8>
+    crc: u32
+    raw: u64
+    method: u64
+    mtime: i64 = 0
+    error: str
+    /// bytes counted against the limit for files the folder listing had wrong
+    held: u64 = 0
+}
+
+/// What the source folder holds that the archive will not.
+pub struct Tally {
+    links: u64
+    streams: u64
+    attrs: u64
+    missing: Vec<str>
+}
+
+/// One entry as written, for reading the archive back.
+pub struct Check {
+    item: u64
+    raw: u64
+    crc: u32
+}
+
+fn walk_tree(root: str, prefix: str, mut items: Vec<Item>, mut tally: Tally, quiet: bool) needs { std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError } {
+    let real_root = real_name_of(root)
+    let todo: Vec<str> = [""]
+    while todo.len() > 0 {
+        let rel: str = todo.pop() ?? ""
+        let dir: str = if rel == "" { root.clone() } else { "$root/$rel" }
+        let listed: Vec<Found> = []
+        try {
+            listed = list_folder(dir)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if rel == "" { fail std.sys.IoError { kind: kind, path: dir.clone() } }
+                tally.missing.push("$rel/ (folder cannot be listed: $kind)")
+            },
+        }
+        for e in listed {
+            let name: str = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+            let full = "$root/$name"
+            let entry = "$prefix$name"
+            if e.broken {
+                tally.missing.push("$name (its name is not valid Unicode; rename it)")
+                continue
+            }
+            let why = check_name(entry)
+            if why != "" {
+                tally.missing.push("$name (cannot be unpacked safely: $why)")
+                continue
+            }
+            let real = inside_name(real_root, name)
+            // a plain small file needs no closer look here: the worker that opens it checks size and date
+            if (e.attrs & 0x410u32) == 0u32 && e.size <= CHUNK {
+                items.push(Item { full: full, name: entry, is_dir: false, size: e.size, mtime: e.mtime, real: real })
+                if (e.attrs & 7u32) != 0u32 { tally.attrs += 1 }
+                continue
+            }
+            try {
+                let st = std.sys.Fs.stat(full)?
+                match st.kind {
+                    .Dir => {
+                        todo.push(name.clone())
+                        items.push(Item { full: full.clone(), name: "$entry/", is_dir: true, size: 0u64, mtime: st.modified.ns, real: "" })
+                        tally.streams += extra_streams(full)
+                    },
+                    .File => items.push(Item { full: full.clone(), name: entry.clone(), is_dir: false, size: st.len, mtime: st.modified.ns, real: real.clone() }),
+                    _ => {
+                        if !quiet { say("skipped (link, junction or special file): $name") }
+                        tally.links += 1
+                        continue
+                    },
+                }
+                if (e.attrs & 7u32) != 0u32 { tally.attrs += 1 }
+            } catch {
+                std.sys.IoError { kind, .. } => tally.missing.push("$name (cannot be looked at: $kind)"),
+            }
+        }
+    }
+}
+
+/// Reads up to `want` bytes at `offset`.
+pub fn read_range(fd: std.os.Fd, offset: u64, want: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(want + 1)
+    read_more(fd, offset, want, mut b)?
+    b.into_vec()
+}
+
+/// The same into an empty buffer that is used again and again.
+fn read_more(fd: std.os.Fd, offset: u64, want: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while b.len() < want {
+        let n = std.sys.Fs.read_at(fd, offset + b.len(), want - b.len(), mut b)?
+        if n == 0 { break }
+    }
+}
+
+/// `read_range` whose failure is about the file being packed.
+fn read_source(fd: std.os.Fd, offset: u64, want: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    try {
+        read_range(fd, offset, want)?
+    } catch {
+        std.sys.IoError { kind, .. } => unreadable(kind)?,
+    }
+}
+
+fn unreadable<T>(kind: std.sys.IoKind) -> T fails { Bad } {
+    fail Bad { why: "cannot be read again: $kind" }
+}
+
+/// The bytes of one unit; `mtime` is set for a small file whose listing was out of date.
+/// Files bigger than their listing says are read whole; this much of that may wait for the writer.
+const HELD_LIMIT: u64 = 67_108_864
+const LATER: str = "to be read by the writer"
+
+fn read_piece(item: Item, unit: Unit, mut mtime: i64, m: Meter, mut data: std.bytes.Bytes, mut held: u64, extra: std.sync.Atomic<u64>, capped: bool) needs { std.sys.Fs, Kernel } fails { std.sys.IoError, Bad } {
+    let fd = std.sys.Fs.open(item.full, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    // a file or folder swapped for a link since the listing would lead somewhere else
+    if item.real != "" && !opened_is(fd, item.real) { fail Bad { why: "it now leads somewhere else (a link took its place)" } }
+    let want = if unit.last { unit.len + 1 } else { unit.len }
+    data.clear()
+    read_more(fd, unit.offset, want, mut data)?
+    if !unit.last {
+        if data.len() != unit.len { fail Bad { why: "changed size while packing" } }
+        return ()
+    }
+    let _ = m.streams.fetch_add(open_streams(fd, item.full), std.sync.Ordering.Relaxed)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if data.len() == unit.len && st.len == item.size && st.modified.ns == item.mtime { return () }
+    // the folder listing can lag behind for open or hard-linked files: read once more, now against the file itself
+    if !unit.single { fail Bad { why: "changed while packing" } }
+    if st.len > 64 * CHUNK { fail Bad { why: "it is ${megabytes(st.len)}, not the ${item.size} bytes the folder listing says (something else is writing it); pack again" } }
+    if capped {
+        let before = extra.fetch_add(st.len, std.sync.Ordering.Relaxed)
+        if before + st.len > HELD_LIMIT {
+            let _ = extra.fetch_sub(st.len, std.sync.Ordering.Relaxed)
+            fail Bad { why: LATER }
+        }
+        held = st.len
+    }
+    data.clear()
+    read_more(fd, 0u64, st.len + 1, mut data)?
+    let again = std.sys.Fs.stat_fd(fd)?
+    if data.len() != st.len || again.len != st.len || again.modified.ns != st.modified.ns { fail Bad { why: "changed while packing" } }
+    mtime = st.modified.ns
+}
+
+fn failed(why: str) -> Piece {
+    Piece { data: [], crc: 0u32, raw: 0u64, method: 0u64, error: why.clone() }
+}
+
+/// What one worker keeps from unit to unit, so that nothing big is allocated again.
+struct Bench {
+    raw: std.bytes.Bytes
+    packed: Vec<u8>
+    scratch: std.compress.deflate.CompressScratch
+}
+
+fn compress_unit(item: Item, unit: Unit, level: u8, m: Meter, mut b: Bench, extra: std.sync.Atomic<u64>, capped: bool) -> Piece needs { std.sys.Fs, Kernel } {
+    let held: u64 = 0
+    let piece = compress_data(item, unit, level, m, mut b, mut held, extra, capped)
+    piece.held = held
+    // a buffer that grew for one odd file is not kept
+    if b.raw.len() > CHUNK + 2 {
+        b.raw = std.bytes.Bytes.with_capacity(CHUNK + 2)
+        b.packed = []
+    }
+    piece
+}
+
+fn compress_data(item: Item, unit: Unit, level: u8, m: Meter, mut b: Bench, mut held: u64, extra: std.sync.Atomic<u64>, capped: bool) -> Piece needs { std.sys.Fs, Kernel } {
+    if item.is_dir { return Piece { data: [], crc: 0u32, raw: 0u64, method: 0u64, mtime: item.mtime, error: "" } }
+    if m.stopped() { return failed("stopped") }
+    m.at(unit.item)
+    try {
+        let mtime = item.mtime
+        read_piece(item, unit, mut mtime, m, mut b.raw, mut held, extra, capped)?
+        let raw: [u8] = b.raw.view_of()
+        let crc = std.hash.crc32(raw)
+        let n = raw.len()
+        if unit.single && (n == 0 || level == 0u8) {
+            m.add(n)
+            return Piece { data: raw.to_vec(), crc: crc, raw: n, method: 0u64, mtime: mtime, error: "" }
+        }
+        b.packed.clear()
+        std.compress.deflate.deflate_level_with_scratch_into(raw, level, mut b.scratch, mut b.packed)
+        m.add(n)
+        if unit.single {
+            if b.packed.len() >= n { return Piece { data: raw.to_vec(), crc: crc, raw: n, method: 0u64, mtime: mtime, error: "" } }
+            return Piece { data: b.packed.view_of().to_vec(), crc: crc, raw: n, method: 8u64, mtime: mtime, error: "" }
+        }
+        if !make_joinable(mut b.packed, unit.last) { return failed("internal error: a compressed block could not be joined") }
+        Piece { data: b.packed.view_of().to_vec(), crc: crc, raw: n, method: 8u64, mtime: mtime, error: "" }
+    } catch {
+        std.sys.IoError { kind, .. } => failed("cannot be read (in use by another program, or no permission): $kind"),
+        Bad { why } => failed(why.clone()),
+    }
+}
+
+/// Units may be this far ahead of the writer: 256 small ones, or about 28 MB of big ones.
+const AHEAD: u64 = 256
+
+fn cost_of(u: Unit) -> u64 { 1 + u.len * 8 / CHUNK }
+
+/// The line between the workers and the writer. Units are taken in order, and only while there is
+/// room, so memory stays bounded and the piece the writer waits for is always under way.
+struct Belt {
+    room: std.sync.Semaphore
+    extra: std.sync.Atomic<u64>
+    quit: std.sync.Atomic<bool>
+}
+
+fn work(belt: Belt, next: std.sync.Mutex<u64>, done: std.sync.Channel<(u64, Piece)>, items: Vec<Item>, units: Vec<Unit>, level: u8, m: Meter) needs { std.sys.Fs, Kernel } {
+    let b = Bench { raw: std.bytes.Bytes.with_capacity(CHUNK + 2), packed: [], scratch: std.compress.deflate.CompressScratch.new() }
+    while true {
+        let k = next.with { mut n =>
+            let mine = n
+            if mine < units.len() {
+                belt.room.acquire(cost_of(units[mine]))
+                n += 1
+            }
+            mine
+        }
+        if k >= units.len() || belt.quit.load(std.sync.Ordering.Relaxed) { break }
+        let piece = compress_unit(items[units[k].item], units[k], level, m, mut b, belt.extra, true)
+        if !(done.send((k, move piece)) is .Ok(_)) { break }
+    }
+}
+
+/// The piece of unit `k`; pieces that come early wait in `early`.
+fn piece_of(done: std.sync.Channel<(u64, Piece)>, k: u64, mut early: Vec<Option<Piece>>) -> Piece fails { Bad } {
+    let kept: Option<Piece> = std.Vec.replace(mut early, k % AHEAD, Option<Piece>.None) catch { _ => Option<Piece>.None }
+    if move kept is .Some(p) { return p }
+    loop {
+        let (n, piece) = done.recv() catch { _ => { fail Bad { why: "stopped" } } }
+        if n == k { return piece }
+        early[n % AHEAD] = .Some(move piece)
+    }
+}
+
+/// Buffered output; `disk` bytes are already in the file, the rest sits in `buf`.
+struct Out {
+    buf: Vec<u8>
+    disk: u64
+    fail_at: u64
+}
+
+fn Out.pos(o: Out) -> u64 { o.disk + o.buf.len() }
+
+fn write_fully(fd: std.os.Fd, at: u64, data: [u8], fail_at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if fail_at != 0 && at + data.len() > fail_at {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 112i32 }, path: "the archive (injected for a test)" }
+    }
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, data[done..data.len()])?
+        if n == 0 { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 112i32 }, path: "the archive" } }
+        done += n
+    }
+}
+
+fn flush(fd: std.os.Fd, mut o: Out) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.buf.len() == 0 { return () }
+    write_fully(fd, o.disk, o.buf.view_of(), o.fail_at)?
+    o.disk += o.buf.len()
+    o.buf.clear()
+}
+
+fn emit(fd: std.os.Fd, mut o: Out, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // big pieces go straight to the file; only small ones are worth collecting
+    let direct = data.len() >= CHUNK / 4
+    if direct || o.buf.len() + data.len() > CHUNK { flush(fd, mut o)? }
+    if direct {
+        write_fully(fd, o.disk, data, o.fail_at)?
+        o.disk += data.len()
+    } else {
+        o.buf.push_bytes(data)
+    }
+}
+
+/// Overwrites bytes already emitted.
+fn patch(fd: std.os.Fd, mut o: Out, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at >= o.disk {
+        for k in 0..data.len() { o.buf[at - o.disk + k] = data[k] }
+    } else {
+        write_fully(fd, at, data, o.fail_at)?
+    }
+}
+
+/// Forgets everything from `at` on (a file that could not be finished).
+fn roll_back(fd: std.os.Fd, mut o: Out, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    flush(fd, mut o)?
+    std.sys.Fs.truncate(fd, at)?
+    o.disk = at
+}
+
+struct Current {
+    lho: u64
+    start: u64
+    crc: u32
+    comp: u64
+    raw: u64
+    method: u64
+    mtime: i64
+    z64: bool
+}
+
+/// Signed 32 bits, as the extended timestamp field holds it.
+fn unix_seconds(ns: i64) -> u64 {
+    std.num.clamp(ns / 1_000_000_000, -2147483648i64, 2147483647i64).to_u64() & MAX32
+}
+
+/// Times the extended field cannot hold (before 1970 for some readers, after 2038) also go in as NTFS time.
+fn needs_ntfs(ns: i64) -> bool {
+    ns < 0 || ns / 1_000_000_000 > 2147483647
+}
+
+fn local_header(item: Item, c: Current) -> Vec<u8> needs { std.sys.Clock } {
+    let (time, date) = dos_time(c.mtime)
+    let name: [u8] = item.name
+    let h: Vec<u8> = []
+    w32(mut h, SIG_LOCAL)
+    w16(mut h, if c.z64 { 45u64 } else { 20u64 })
+    w16(mut h, 0x0800u64)
+    w16(mut h, c.method)
+    w16(mut h, time)
+    w16(mut h, date)
+    w32(mut h, c.crc.to_u64())
+    w32(mut h, if c.z64 { MAX32 } else { c.comp })
+    w32(mut h, if c.z64 { MAX32 } else { c.raw })
+    w16(mut h, name.len())
+    w16(mut h, if c.z64 { 29u64 } else { 9u64 })
+    h.push_bytes(name)
+    if c.z64 {
+        w16(mut h, 1u64)
+        w16(mut h, 16u64)
+        w64(mut h, c.raw)
+        w64(mut h, c.comp)
+    }
+    w16(mut h, 0x5455u64)
+    w16(mut h, 5u64)
+    h.push(1u8)
+    w32(mut h, unix_seconds(c.mtime))
+    h
+}
+
+fn central_record(mut cd: Vec<u8>, item: Item, c: Current) needs { std.sys.Clock } {
+    let (time, date) = dos_time(c.mtime)
+    let name: [u8] = item.name
+    let big: Vec<u8> = []
+    if c.raw >= MAX32 { w64(mut big, c.raw) }
+    if c.comp >= MAX32 { w64(mut big, c.comp) }
+    if c.lho >= MAX32 { w64(mut big, c.lho) }
+    let zlen = big.len()
+    let version: u64 = if zlen > 0 || c.z64 { 45u64 } else { 20u64 }
+    w32(mut cd, SIG_CENTRAL)
+    w16(mut cd, 45u64)
+    w16(mut cd, version)
+    w16(mut cd, 0x0800u64)
+    w16(mut cd, c.method)
+    w16(mut cd, time)
+    w16(mut cd, date)
+    w32(mut cd, c.crc.to_u64())
+    w32(mut cd, std.num.min(c.comp, MAX32))
+    w32(mut cd, std.num.min(c.raw, MAX32))
+    w16(mut cd, name.len())
+    w16(mut cd, 9u64 + if zlen > 0 { zlen + 4 } else { 0u64 } + if needs_ntfs(c.mtime) { 36u64 } else { 0u64 })
+    w16(mut cd, 0u64)
+    w16(mut cd, 0u64)
+    w16(mut cd, 0u64)
+    w32(mut cd, if item.is_dir { 0x10u64 } else { 0x20u64 })
+    w32(mut cd, std.num.min(c.lho, MAX32))
+    cd.push_bytes(name)
+    if zlen > 0 {
+        w16(mut cd, 1u64)
+        w16(mut cd, zlen)
+        cd.push_bytes(big.view_of())
+    }
+    w16(mut cd, 0x5455u64)
+    w16(mut cd, 5u64)
+    cd.push(1u8)
+    w32(mut cd, unix_seconds(c.mtime))
+    if needs_ntfs(c.mtime) {
+        let ticks = (c.mtime / 100 + 116444736000000000).to_u64()
+        w16(mut cd, 0x000au64)
+        w16(mut cd, 32u64)
+        w32(mut cd, 0u64)
+        w16(mut cd, 1u64)
+        w16(mut cd, 24u64)
+        w64(mut cd, ticks)
+        w64(mut cd, ticks)
+        w64(mut cd, ticks)
+    }
+}
+
+/// Deflate did not make the big file smaller: write it again as Stored.
+fn open_source(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Bad } {
+    try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => { fail Bad { why: "cannot be read again: $kind" } },
+    }
+}
+
+fn unchanged(item: Item) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(item.full)?
+        st.len == item.size && st.modified.ns == item.mtime
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn store_again(fd: std.os.Fd, mut o: Out, item: Item, mut c: Current, m: Meter) needs { std.sys.Fs, Kernel } fails { std.sys.IoError, Bad } {
+    roll_back(fd, mut o, c.start)?
+    let src = open_source(item.full)?
+    defer std.sys.Fs.close(move src) catch { _ => () }
+    if item.real != "" && !opened_is(src, item.real) { fail Bad { why: "it now leads somewhere else (a link took its place)" } }
+    let at: u64 = 0
+    let crc = 0u32
+    while at < item.size {
+        if m.stopped() { fail Bad { why: "stopped" } }
+        let data = read_source(src, at, std.num.min(CHUNK, item.size - at))?
+        if data.len() == 0 { fail Bad { why: "changed while packing" } }
+        crc = std.hash.crc32_from(crc, data.view_of())
+        at += data.len()
+        emit(fd, mut o, data.view_of())?
+    }
+    if !unchanged(item) { fail Bad { why: "changed while packing" } }
+    c.crc = crc
+    c.comp = at
+    c.method = 0u64
+}
+
+fn comment_for(missing: u64) -> str {
+    if missing == 0 { "" } else { "INCOMPLETE: $missing file(s) or folder(s) could not be packed" }
+}
+
+/// Takes the pieces in order and writes the entries, while the workers go on.
+fn write_units(belt: Belt, done: std.sync.Channel<(u64, Piece)>, fd: std.os.Fd, items: Vec<Item>, units: Vec<Unit>, level: u8, m: Meter, mut o: Out, mut cd: Vec<u8>, mut missing: Vec<str>, mut written: Vec<Check>)
+needs { std.sys.Fs, std.sys.Clock, Kernel } fails { std.sys.IoError, Bad } {
+    let cur = Current { lho: 0u64, start: 0u64, crc: 0u32, comp: 0u64, raw: 0u64, method: 0u64, mtime: 0i64, z64: false }
+    let dropped: u64 = 0xFFFFFFFFFFFFFFFF
+    let early: Vec<Option<Piece>> = []
+    for _ in 0..AHEAD { early.push(.None) }
+    for at in 0..units.len() {
+        let piece = piece_of(done, at, mut early)?
+        if piece.held > 0 { let _ = belt.extra.fetch_sub(piece.held, std.sync.Ordering.Relaxed) }
+        // too much was waiting: this one is read here, one at a time
+        if piece.error == LATER {
+            let bench = Bench { raw: std.bytes.Bytes.with_capacity(CHUNK + 2), packed: [], scratch: std.compress.deflate.CompressScratch.new() }
+            piece = compress_unit(items[units[at].item], units[at], level, m, mut bench, belt.extra, false)
+        }
+        belt.room.release(cost_of(units[at]))
+        if m.stopped() { fail Bad { why: "stopped" } }
+        let i = units[at].item
+        if i == dropped { continue }
+        let single = units[at].single
+        if piece.error != "" {
+            missing.push("${items[i].name} (${piece.error})")
+            dropped = i
+            if units[at].offset > 0 { roll_back(fd, mut o, cur.lho)? }
+            continue
+        }
+        if units[at].offset == 0 {
+            cur.lho = o.pos()
+            cur.crc = piece.crc
+            cur.raw = if single { piece.raw } else { items[i].size }
+            cur.comp = if single { piece.data.len() } else { 0u64 }
+            cur.method = piece.method
+            cur.mtime = if single { piece.mtime } else { items[i].mtime }
+            cur.z64 = items[i].size >= 0xF0000000
+            let h = local_header(items[i], cur)
+            emit(fd, mut o, h.view_of())?
+            cur.start = o.pos()
+        } else {
+            cur.crc = crc_combine(cur.crc, piece.crc, piece.raw)
+        }
+        emit(fd, mut o, piece.data.view_of())?
+        if units[at].last {
+            // every block is in now: a change after an early block was read shows here
+            if !single && !unchanged(items[i]) {
+                missing.push("${items[i].name} (changed while packing)")
+                roll_back(fd, mut o, cur.lho)?
+                continue
+            }
+            if !single {
+                cur.comp = o.pos() - cur.start
+                let kept = true
+                if cur.comp >= cur.raw {
+                    try {
+                        store_again(fd, mut o, items[i], mut cur, m)?
+                    } catch {
+                        Bad { why } => {
+                            if why == "stopped" { fail Bad { why: why.clone() } }
+                            missing.push("${items[i].name} (${why})")
+                            kept = false
+                        },
+                        std.sys.IoError { kind, path } => { fail std.sys.IoError { kind: kind, path: path.clone() } },
+                    }
+                }
+                if !kept {
+                    roll_back(fd, mut o, cur.lho)?
+                    continue
+                }
+                let h = local_header(items[i], cur)
+                patch(fd, mut o, cur.lho, h.view_of())?
+            }
+            written.push(Check { item: i, raw: cur.raw, crc: cur.crc })
+            central_record(mut cd, items[i], cur)
+        }
+    }
+}
+
+/// Writes the whole archive; files that fail are left out and named in `missing`.
+fn write_archive(fd: std.os.Fd, items: Vec<Item>, threads: u64, level: u8, m: Meter, mut missing: Vec<str>, mut written: Vec<Check>) -> u64
+needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Kernel } fails { std.sys.IoError, Bad } {
+    let units: Vec<Unit> = []
+    for i in 0..items.len() {
+        let size = items[i].size
+        let at: u64 = 0
+        let single = size <= CHUNK
+        while true {
+            let len = std.num.min(CHUNK, size - at)
+            let last = at + len >= size
+            units.push(Unit { item: i, offset: at, len: len, single: single, last: last })
+            at += len
+            if last { break }
+        }
+    }
+    let o = Out { buf: [], disk: 0u64, fail_at: m.fail_at }
+    let cd: Vec<u8> = []
+    let belt = Belt { room: std.sync.Semaphore.new(AHEAD), extra: std.sync.Atomic.new(0u64), quit: std.sync.Atomic.new(false) }
+    let next = std.sync.Mutex.new(0u64)
+    let done = std.sync.Channel.unbounded<(u64, Piece)>()
+    let io_fault: Option<std.sys.IoError> = .None
+    let fault: str = ""
+    scope {
+        let crew = fork { std.tasks.for_n_unordered(threads, threads, { _ => work(belt, next, done, items, units, level, m) }) }
+        try {
+            write_units(belt, done, fd, items, units, level, m, mut o, mut cd, mut missing, mut written)?
+        } catch {
+            std.sys.IoError { kind, path } => { io_fault = .Some(std.sys.IoError { kind: kind, path: path.clone() }) },
+            Bad { why } => { fault = why.clone() },
+        }
+        // whatever happened, no worker may be left waiting for room
+        belt.quit.store(true, std.sync.Ordering.Relaxed)
+        belt.room.release(1_000_000u64)
+        std.tasks.Task.join_ok(move crew)
+    }
+    let _ = std.sync.Mutex.into_inner(move next)
+    std.sync.Channel.release(move done)
+    if io_fault is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    if fault != "" { fail Bad { why: fault } }
+    let cd_at = o.pos()
+    let cd_len = cd.len()
+    let count = written.len()
+    emit(fd, mut o, cd.view_of())?
+    let tail: Vec<u8> = []
+    if count >= MAX16 || cd_at >= MAX32 || cd_len >= MAX32 {
+        let z_at = o.pos()
+        w32(mut tail, SIG_END64)
+        w64(mut tail, 44u64)
+        w16(mut tail, 45u64)
+        w16(mut tail, 45u64)
+        w32(mut tail, 0u64)
+        w32(mut tail, 0u64)
+        w64(mut tail, count)
+        w64(mut tail, count)
+        w64(mut tail, cd_len)
+        w64(mut tail, cd_at)
+        w32(mut tail, SIG_LOC64)
+        w32(mut tail, 0u64)
+        w64(mut tail, z_at)
+        w32(mut tail, 1u64)
+    }
+    let comment = comment_for(missing.len())
+    let note: [u8] = comment
+    w32(mut tail, SIG_END)
+    w16(mut tail, 0u64)
+    w16(mut tail, 0u64)
+    w16(mut tail, std.num.min(count, MAX16))
+    w16(mut tail, std.num.min(count, MAX16))
+    w32(mut tail, std.num.min(cd_len, MAX32))
+    w32(mut tail, std.num.min(cd_at, MAX32))
+    w16(mut tail, note.len())
+    tail.push_bytes(note)
+    emit(fd, mut o, tail.view_of())?
+    flush(fd, mut o)?
+    o.disk
+}
+
+/// Writes the temporary file and pushes it through to the disk.
+fn write_and_sync(move fd: std.os.Fd, items: Vec<Item>, threads: u64, level: u8, m: Meter, mut missing: Vec<str>, mut written: Vec<Check>) -> u64
+needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Kernel } fails { std.sys.IoError, Bad } {
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    let size = write_archive(fd, items, threads, level, m, mut missing, mut written)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    size
+}
+
+/// Reads the finished file back: directory always, every checksum unless `test` is off.
+fn verify(tmp: str, items: Vec<Item>, written: Vec<Check>, threads: u64, deep: bool, m: Meter)
+needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Kernel } fails { std.sys.IoError, Bad } {
+    let (entries, _comment) = open_directory(tmp)?
+    check_tree(entries)?
+    let wrong = "the finished archive did not read back right, so it was not saved"
+    if entries.len() != written.len() { fail Bad { why: "$wrong (entry count)" } }
+    let total: u64 = 0
+    let ids: Vec<u64> = []
+    for k in 0..entries.len() {
+        if entries[k].usize_ != written[k].raw || entries[k].crc != written[k].crc || entries[k].name != items[written[k].item].name {
+            fail Bad { why: "$wrong (${entries[k].name})" }
+        }
+        total += written[k].raw
+        ids.push(written[k].item)
+    }
+    if !deep { return }
+    m.start(2u64, total)
+    let ran = run_entries(tmp, Target { root: "", real: [], mark: [] }, entries, ids, threads, false, m)
+    if m.stopped() { fail Bad { why: "stopped" } }
+    if ran.failure != "" { fail Bad { why: "$wrong: ${ran.failure}" } }
+}
+
+fn incomplete_name(out: str) -> str needs { std.sys.Fs } {
+    let b: [u8] = out
+    let stem = out.clone()
+    let ext: str = ""
+    if std.text.ends_with(std.text.upper(out), ".ZIP") {
+        stem = std.text.from_utf8_lossy(b[0..b.len() - 4])
+        ext = ".zip"
+    }
+    if too_long("$stem.INCOMPLETE-1$ext") { stem = with_short_name(stem, 230) }
+    let name = "$stem.INCOMPLETE$ext"
+    let n: u64 = 2
+    while there(name) {
+        name = "$stem.INCOMPLETE-$n$ext"
+        n += 1
+    }
+    name
+}
+
+/// `auto` (a chosen name): if it is taken meanwhile, take the next one.
+fn pack_inner(out: str, items: Vec<Item>, tally: Tally, o: Opts, m: Meter, total: u64, auto: str) -> Report
+needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, Kernel } {
+    let tmp = partial_name(out, std.sys.Process.pid())
+    let made = false
+    let lines: Vec<str> = []
+    try {
+        let missing: Vec<str> = tally.missing.clone()
+        let written: Vec<Check> = []
+        let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.CreateNew)?
+        made = true
+        m.start(1u64, total)
+        let size = write_and_sync(move fd, items, o.threads, o.level, m, mut missing, mut written)?
+        if m.stopped() { fail Bad { why: "stopped" } }
+        let began = std.perf.now_ns()
+        verify(tmp, items, written, o.threads, o.verify, m)?
+        let checked = (std.perf.now_ns() - began) / 1_000_000
+        if m.stopped() { fail Bad { why: "stopped" } }
+        let target: str = if missing.len() == 0 { out.clone() } else { incomplete_name(out) }
+        let err = publish(tmp, target)
+        while auto != "" && missing.len() == 0 && (err == 183u32 || err == 80u32) {
+            target = free_name(auto, ".zip")
+            err = publish(tmp, target)
+        }
+        if err != 0u32 {
+            if err == 183u32 || err == 80u32 { fail Bad { why: "a file with that name appeared meanwhile, it was left as is: $target" } }
+            return Report { code: 1u8, lines: ["error: the archive is finished and checked, but could not be given its name $target (Windows error $err; a virus scanner or another program may hold it)", "it is kept as: $tmp  - rename it to .zip yourself"] }
+        }
+        made = false
+        let raw: u64 = 0
+        for k in 0..written.len() { raw += written[k].raw }
+        let how: str = if o.verify { "every file checked in ${checked / 1000}.${(checked / 100) % 10} s" } else { "file checksums NOT checked" }
+        lines.push("packed ${written.len()} entries, $raw bytes -> $size bytes, $how")
+        lines.push("saved as $target")
+        let streams = tally.streams + m.streams.load(std.sync.Ordering.Relaxed)
+        if tally.links + streams + tally.attrs > 0 {
+            lines.push("not kept: ${tally.links} links/junctions skipped, $streams alternate data streams, ${tally.attrs} read-only/hidden/system attributes")
+        }
+        let code: u8 = if tally.links > 0 { 3u8 } else { 0u8 }
+        if missing.len() > 0 {
+            for name in missing { lines.push("MISSING: $name") }
+            lines.push("WARNING: THE ARCHIVE IS INCOMPLETE. ${missing.len()} file(s) or folder(s) are not in it (listed above).")
+            code = 4u8
+        }
+        Report { code: code, lines: move lines }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if made { std.sys.Fs.remove(tmp) catch { _ => () } }
+            Report { code: 1u8, lines: ["error: ${io_text(kind, path)}", "nothing was saved"] }
+        },
+        Bad { why } => {
+            if made { std.sys.Fs.remove(tmp) catch { _ => () } }
+            if why == "stopped" {
+                Report { code: 130u8, lines: [if m.stop_event != 0 { "stopped, nothing was saved" } else { "stopped by Ctrl+C, nothing was saved" }] }
+            } else {
+                Report { code: 1u8, lines: ["error: $why", "nothing was saved"] }
+            }
+        },
+    }
+}
+
+/// A rough guess of the packed size from the first 64 KB of up to 100 files.
+fn likely_size(items: Vec<Item>, total: u64) -> u64 needs { std.sys.Fs } {
+    let step = std.num.max(items.len() / 100, 1u64)
+    let seen: u64 = 0
+    let small: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        if !items[i].is_dir && items[i].size > 0 {
+            try {
+                let fd = std.sys.Fs.open(items[i].full, std.sys.OpenHow.Read)?
+                defer std.sys.Fs.close(move fd) catch { _ => () }
+                let data = read_range(fd, 0u64, 65536u64)?
+                let z = std.compress.deflate.deflate_level(data.view_of(), 1u8)
+                seen += data.len()
+                small += std.num.min(z.len(), data.len())
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+        }
+        i += step
+    }
+    if seen == 0 { return total }
+    total / 1000 * (small * 1000 / seen)
+}
+
+/// Refuses unless the worst case fits with the reserve, or `--force-space` is given.
+fn check_space(parent: str, items: Vec<Item>, total: u64, o: Opts) needs { std.sys.Fs, std.sys.Stdio, Kernel } fails { Bad } {
+    let names: u64 = 0
+    for i in 0..items.len() {
+        let n: [u8] = items[i].name
+        names += n.len()
+    }
+    let headers = items.len() * 134 + names * 2 + 200
+    let worst = total + total / 1000 + headers
+    let asked: Option<u64> = if o.free_fails { .None } else if o.free is .Some(f) { .Some(f) } else { free_bytes(parent) }
+    let free: u64 = asked ?? 0u64
+    if asked.is_none() {
+        if !o.force { fail Bad { why: "could not check free space on $parent. Nothing was written. Add --force-space to go on without the check." } }
+        say("warning: could not check free space on $parent. Continuing because of --force-space.")
+        return
+    }
+    if free >= worst + RESERVE { return }
+    let likely = likely_size(items, total) + headers
+    let fits: str = if free >= likely + RESERVE { "only the likely size fits" } else { "not even the likely size fits" }
+    let text = "not enough free space for certain: up to ${megabytes(worst)} plus a ${megabytes(RESERVE)} reserve is needed, the drive has ${megabytes(free)}; likely archive size ${megabytes(likely)}, $fits"
+    if !o.force { fail Bad { why: "$text. Nothing was written. Add --force-space to try anyway." } }
+    say("warning: $text. Continuing because of --force-space.")
+}
+
+fn add_source(source: str, keep_name: bool, mut items: Vec<Item>, mut tally: Tally, quiet: bool) needs { std.sys.Fs, std.sys.Stdio, Kernel } fails { std.sys.IoError, Bad } {
+    if !there(source) { fail Bad { why: "not found: $source" } }
+    let st = std.sys.Fs.stat(source)?
+    let (_up, name) = split_path(source)
+    match st.kind {
+        .Dir => {
+            let prefix: str = ""
+            if keep_name {
+                if name == "" || check_name(name) != "" { fail Bad { why: "this folder cannot be put in by name, pick its contents instead: $source" } }
+                prefix = "$name/"
+                items.push(Item { full: source.clone(), name: prefix.clone(), is_dir: true, size: 0u64, mtime: st.modified.ns, real: "" })
+                tally.streams += extra_streams(source)
+                if has_attributes(source) { tally.attrs += 1 }
+            }
+            walk_tree(source, prefix, mut items, mut tally, quiet)?
+        },
+        .File => {
+            let why = check_name(name)
+            if why != "" { fail Bad { why: "this name cannot be unpacked safely ($why): $source" } }
+            items.push(Item { full: source.clone(), name: name.clone(), is_dir: false, size: st.len, mtime: st.modified.ns, real: real_name_of(source) })
+            if has_attributes(source) { tally.attrs += 1 }
+        },
+        _ => { fail Bad { why: "links and junctions are not packed: $source" } },
+    }
+}
+
+/// An empty `out_arg` means: choose the name beside the sources.
+pub fn pack(out_arg: str, source_args: Vec<str>, o: Opts) -> u8
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Kernel, Gui } {
+    try {
+        let sources: Vec<str> = []
+        for a in source_args { sources.push(absolute(a)) }
+        for source in sources {
+            if !there(source) { fail Bad { why: "not found: $source" } }
+        }
+        let auto: str = ""
+        let out: str = ""
+        if out_arg == "" {
+            for source in sources {
+                if is_root(source) { fail Bad { why: "this is a whole drive or share, which gets no name of its own. Use: kitsunezip pack OUT.zip $source" } }
+            }
+            auto = archive_stem(sources)
+            if too_long("$auto.zip") {
+                auto = with_short_name(auto, 240)
+                say("note: with .zip the name would be longer than Windows allows, so the name of the zip is shortened")
+            }
+            out = free_name(auto, ".zip")
+            if out != "$auto.zip" { say("note: $auto.zip already exists, saving as $out") }
+        } else {
+            out = absolute(out_arg)
+            if too_long(out) { fail Bad { why: "$TOO_LONG: $out" } }
+            if there(out) { fail Bad { why: "archive exists, not overwriting: $out" } }
+        }
+        let (parent, _base) = split_path(out)
+        if !is_folder(parent) { fail Bad { why: "the folder for the archive does not exist (is the drive there?): $parent" } }
+        tell_leftovers(out, o.quiet)
+        let items: Vec<Item> = []
+        let tally = Tally { links: 0u64, streams: 0u64, attrs: 0u64, missing: [] }
+        let keep_name = o.with_folder || sources.len() > 1
+        for source in sources { add_source(source, keep_name, mut items, mut tally, o.quiet)? }
+        items.sort_by_key({ it => it.name.clone() })
+        let taken: std.Set<str> = std.Set.new()
+        let total: u64 = 0
+        let names: Vec<str> = []
+        for i in 0..items.len() {
+            if !taken.insert(key_of(items[i].name)) { fail Bad { why: "two of the chosen items have the same name: ${items[i].name}" } }
+            total += items[i].size
+            names.push(items[i].name.clone())
+        }
+        check_space(parent, items, total, o)?
+        // boxes: what is said is read afterwards, so no lines of progress in between
+        let m = Meter.new(o.quiet || o.boxes, o.fail_at)
+        m.stop_event = o.stop_event
+        m.window = o.window
+        m.verify = o.verify
+        let report = scope {
+            let watcher = fork { watch(m, names) }
+            let r = pack_inner(out, items, tally, o, m, total, auto)
+            m.done_with(r.code == 0u8 || r.code == 3u8)
+            m.wait_cleared()
+            for line in r.lines { say(line) }
+            if o.window && r.code == 0u8 { say("done, this window closes in 3 seconds") }
+            std.tasks.Task.join_ok(move watcher)
+            r
+        }
+        report.code
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("error: ${io_text(kind, path)}")
+            say("nothing was saved")
+            1u8
+        },
+        Bad { why } => {
+            say("error: $why")
+            1u8
+        },
+    }
+}

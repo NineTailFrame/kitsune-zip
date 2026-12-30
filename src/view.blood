@@ -1,0 +1,762 @@
+/// Running the "look inside" window: creating it and doing what is clicked.
+namespace packer
+
+struct Screen {
+    archive: str
+    prefix: str
+    filter: str
+    column: u64
+    down: bool
+    note: str
+    /// names whose letters are a guess; stays while the window is open
+    letters: str
+}
+
+fn control(parent: u64, class: str, text: str, style: u32, id: u64, font: u64) -> u64 needs { Gui, Kernel } {
+    let c = wide(class)
+    let t = wide(text)
+    let ex: u32 = if class == "EDIT" { 0x200u32 } else { 0u32 }
+    let h = Gui.create_window(ex, c.view_of(), t.view_of(), 0x50000000u32 | style, 0i32, 0i32, 10i32, 10i32, parent, id, Gui.module(0u64), 0u64)
+    let _ = Gui.send(h, 0x0030u32, font, 1u64)
+    h
+}
+
+/// Text for a box: no control or direction characters, no endless line, no box taller than
+/// the screen (archives decide what is in some of these lines).
+pub fn boxed(text: str) -> str {
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for line in std.text.split(text, "\n") {
+        let l: str = shortened_to(printable(line), 260u64)
+        let n: [u8] = l
+        used += n.len()
+        if out.len() >= 24 || used > 2000 {
+            out.push("...")
+            break
+        }
+        out.push(l)
+    }
+    std.text.join(out, "\n")
+}
+
+fn shortened_to(text: str, limit: u64) -> str {
+    let b: [u8] = text
+    if b.len() <= limit { return text.clone() }
+    let cut = limit
+    while cut > 0 && (b[cut] & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${std.text.from_utf8_lossy(b[0..cut])}..."
+}
+
+fn say_box(owner: u64, text: str, kind: u32) -> i32 needs { Look, Kernel } {
+    let t = wide(boxed(text))
+    let title = wide("Kitsune Zip")
+    // the icon bits are dropped: a box with an icon plays a Windows sound, and this program is silent
+    Look.message_box(owner, t.view_of(), title.view_of(), kind & 0x4010Fu32)
+}
+
+/// A new file of ours for messages below the user's temporary folder; "" when there is no such folder.
+fn message_file(number: u64) -> str needs { std.sys.Env, std.sys.Fs, Look, Kernel } {
+    let temp: str = std.sys.Env.var_non_empty("TEMP") ?? ""
+    if temp == "" { return "" }
+    let folder = "${absolute(temp)}\\KitsuneZip"
+    if !there(folder) {
+        try { std.sys.Fs.create_dir(folder)? } catch { std.sys.IoError { .. } => {} }
+    }
+    // Windows uses process numbers again: a file of an earlier run may have the name
+    let n = number
+    while n < number + 10000 {
+        let name = "$folder\\message-${Look.process_id()}-$n.txt"
+        if !there(name) { return name }
+        n += 1
+    }
+    ""
+}
+
+/// Keeps the whole text of a right-click job. False when it could not all be written.
+fn saved(path: str, text: str) -> bool needs { Kernel } {
+    if path == "" { return false }
+    let h = NO_HANDLE
+    let ok = try {
+        h = create_new(path)?
+        write_handle(h, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if h == NO_HANDLE { return false }
+    if !ok { delete_on_close(h) }
+    close_checked(h) && ok
+}
+
+/// What a second copy said, without its last line, and whether that line is there.
+pub fn all_said(text: str) -> (str, bool) {
+    let t: str = std.text.trim(text)
+    if !std.text.ends_with(t, LAST_LINE) { return (t, false) }
+    let b: [u8] = t
+    let mark: [u8] = LAST_LINE
+    (std.text.from_utf8_lossy(b[0..b.len() - mark.len()]), true)
+}
+
+/// For a job whose messages did not all arrive: what its exit code still tells.
+pub fn missing_note(code: u32) -> str {
+    let what: str = if code == 0u32 { "It ended without an error." }
+        else if code == 3u32 { "Links were skipped, they are not in the zip." }
+        else if code == 4u32 { "THE ZIP IS INCOMPLETE: something could not be packed." }
+        else if code == 5u32 { "There was a warning you should have read." }
+        else { "It ended with code $code." }
+    "Some messages of this job are missing (is the drive with your temporary files full?). $what Check the result before you rely on it."
+}
+
+/// A second copy of the program doing one job. `kind`: 0 unpack, 1 test, 2 look at one file,
+/// 3 update check, 4 a job of the right-click menu.
+struct Job {
+    process: u64
+    log: str
+    /// a job of the right-click menu: where its messages come out (they need no file)
+    pipe: u64
+    kind: u64
+    /// signalled to end it (0 for the update check, which is simply ended)
+    stop: u64
+    /// the update check must be done by then
+    until: u64
+}
+
+/// A second copy of this program does the work. It gets no console (so no terminal appears); what
+/// it prints goes into a file of ours, and it shows the progress picture itself.
+fn start_job(owner: u64, arguments: str, kind: u64, mut jobs: Vec<Job>, mut counter: u64) needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
+    let path: Vec<u16> = []
+    for _ in 0..1024u64 { path.push(0u16) }
+    let n = Look.own_path(0u64, mut path.view_of_mut(), 1023u32).to_u64()
+    let program = from_wide(path.view_of()[0..std.num.min(n, 1023u64)])
+    counter += 1
+    let log: str = if kind == 4 { "" } else { message_file(counter) }
+    if log == "" && kind != 4 {
+        let _ = say_box(owner, "Could not start: there is no temporary folder.", 0x10u32)
+        return
+    }
+    // a handle the other copy may inherit
+    let security: Vec<u8> = []
+    w32(mut security, 24u64)
+    w32(mut security, 0u64)
+    w64(mut security, 0u64)
+    w32(mut security, 1u64)
+    w32(mut security, 0u64)
+    let pipe: u64 = 0
+    let out: u64 = NO_HANDLE
+    if kind == 4 {
+        if Kernel.create_pipe(mut pipe, mut out, security.view_of(), 65536u32) == 0i32 {
+            let _ = say_box(owner, "Could not start: Windows gave no pipe for the messages.", 0x10u32)
+            return
+        }
+        // the other copy gets the writing end only: if this one is ended, it still finishes its work
+        let _ = Kernel.handle_flags(pipe, 1u32, 0u32)
+    } else {
+        let lw = std.sys.to_win32_wide_path(log)
+        out = Look.create_shared(lw.view_of(), 0x40000000u32, 7u32, security.view_of(), 1u32, 0x80u32, 0u64)
+    }
+    if out == NO_HANDLE {
+        let _ = say_box(owner, "Could not start: no temporary folder to write to.", 0x10u32)
+        return
+    }
+    let startup: Vec<u8> = []
+    for i in 0..104u64 { startup.push(if i == 0 { 104u8 } else { 0u8 }) }
+    startup[61] = 1u8
+    for i in 0..8u64 {
+        startup[88 + i] = ((out >> (8 * i)) & 0xFF).to_u8()
+        startup[96 + i] = ((out >> (8 * i)) & 0xFF).to_u8()
+    }
+    let info: [u8; 24] = [0u8; 24]
+    let app = wide(program)
+    // an event the other copy can watch: how Stop and closing the window reach it
+    let stop: u64 = 0
+    let extra: str = ""
+    if kind != 3 {
+        stop = Kernel.create_event(security.view_of(), 1i32, 0i32, 0u64)
+        extra = "--stop-event $stop "
+    }
+    // a right-click job also tells its notes and every skipped link
+    let quiet: str = if kind == 4 { "" } else { "--quiet " }
+    let command = wide("\"$program\" --boxes $quiet$extra$arguments")
+    let started = Look.create_process(app.view_of(), mut command.view_of_mut(), 0u64, 0u64, 1i32, 0x08000000u32, 0u64, 0u64, startup.view_of(), mut info)
+    close_file(out)
+    if started == 0i32 {
+        if stop != 0 { close_file(stop) }
+        if pipe != 0 { close_file(pipe) }
+        let _ = say_box(owner, "Could not start the second copy of Kitsune Zip.", 0x10u32)
+        return
+    }
+    close_file(number(info, 8, 8))
+    jobs.push(Job { process: number(info, 0, 8), log: log, pipe: pipe, kind: kind, stop: stop, until: std.perf.now_ns() + ANSWER_TIME })
+    if kind != 4 { let _ = Look.set_timer(owner, 1u64, 200u32, 0u64) }
+}
+
+/// The last lines of what a job printed, without the line about the closing countdown, and
+/// whether everything arrived.
+fn job_text(log: str) -> (str, bool) needs { std.sys.Fs } {
+    let file: str = try { std.sys.Fs.read_text(log)? } catch { _ => "" }
+    let (all, whole) = all_said(file)
+    let lines: Vec<str> = []
+    for line in std.text.split(all, "\n") {
+        let t: str = std.text.trim(line)
+        if t == "" || std.text.starts_with(t, "done, this window") { continue }
+        if lines.len() < 24 { lines.push(t) }
+    }
+    (std.text.join(lines, "\n"), whole)
+}
+
+/// One argument as another program reads it back from a command line.
+pub fn quoted_argument(arg: str) -> str {
+    let b: [u8] = arg
+    let out: Vec<u8> = ['"']
+    let slashes: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\\' {
+            slashes += 1
+            continue
+        }
+        // backslashes count double in front of a quote, and the quote gets one of its own
+        for _ in 0..(if b[i] == '"' { slashes * 2 + 1 } else { slashes }) { out.push('\\') }
+        slashes = 0
+        out.push(b[i])
+    }
+    for _ in 0..slashes * 2 { out.push('\\') }
+    out.push('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn starts_with_any(line: str, heads: Vec<str>) -> bool {
+    for h in heads {
+        if std.text.starts_with(line, h) { return true }
+    }
+    false
+}
+
+/// What a right-click job said, as text for one box, and whether something was shortened or left
+/// out. The lines that can come by the hundred give way first; every other line stays.
+pub fn fitted(all: str) -> (str, bool) {
+    let lines: Vec<str> = []
+    let bytes: u64 = 0
+    let long = false
+    for line in std.text.split(all, "\n") {
+        let t: str = std.text.trim(line)
+        if t == "" || std.text.starts_with(t, "done, this window") { continue }
+        let n: [u8] = t
+        bytes += n.len()
+        if n.len() > 260 { long = true }
+        lines.push(t)
+    }
+    if lines.len() <= 22 && bytes <= 1800 && !long { return (std.text.join(lines, "\n"), false) }
+    for limit in [260u64, 200u64, 150u64, 110u64] {
+        let out: Vec<str> = []
+        let size: u64 = 0
+        let many: u64 = 0
+        for line in lines {
+            let l: str = line.clone()
+            if starts_with_any(line, ["skipped (", "MISSING: ", "really ", "note: unfinished leftover"]) {
+                many += 1
+                if many > 5 { continue }
+                l = shortened_to(line, 100u64)
+            } else {
+                let halves = std.text.split(line, " already exists, ")
+                l = if halves.len() == 2 { "${shortened_to(halves[0], limit / 2 - 14)} already exists, ${shortened_to(halves[1], limit / 2 - 14)}" } else { shortened_to(line, limit) }
+            }
+            let n: [u8] = l
+            size += n.len()
+            out.push(l)
+        }
+        if many > 5 { out.push("... and ${many - 5} more of these") }
+        if size <= 1500 || limit == 110 { return (std.text.join(out, "\n"), true) }
+    }
+    ("", true)
+}
+
+/// True when a right-click job said more than its ordinary result, which the picture tells.
+pub fn worth_a_box(text: str) -> bool {
+    if text == "" { return true }
+    for line in std.text.split(text, "\n") {
+        if !starts_with_any(line, ["packed ", "saved as ", "unpacked ", "into "]) || std.text.contains(line, "(warning: ") { return true }
+    }
+    false
+}
+
+/// Reads a pipe to its end. True when there was more than anybody could want to keep.
+fn everything_from(pipe: u64) -> (str, bool) needs { Kernel } {
+    let all: Vec<u8> = []
+    let piece: [u8; 4096] = [0u8; 4096]
+    let lost = false
+    loop {
+        let got = 0u32
+        if Kernel.read_file(pipe, mut piece, mut got, 0u64) == 0i32 || got == 0u32 { break }
+        if all.len() < 32_000_000 { all.push_bytes(piece[0..got.to_u64()]) } else { lost = true }
+    }
+    (std.text.from_utf8_lossy(all.view_of()), lost)
+}
+
+/// Pack, Unpack and Test of the right-click menu, without a text window: a second copy does the
+/// work and shows the picture, this one waits and shows in a box what the person must read.
+pub fn menu_job(args: Vec<str>, testing: bool) -> u8 needs { std.sys.Env, std.sys.Fs, Gui, Look, Kernel } {
+    let parts: Vec<str> = []
+    for a in args { parts.push(quoted_argument(a)) }
+    let _ = Gui.dpi_aware(0xFFFFFFFFFFFFFFFCu64)
+    let jobs: Vec<Job> = []
+    let counter: u64 = 0
+    start_job(0u64, std.text.join(parts, " "), 4u64, mut jobs, mut counter)
+    // it has said so in a box
+    if jobs.len() == 0 { return 1u8 }
+    let (heard, lost) = everything_from(jobs[0].pipe)
+    close_file(jobs[0].pipe)
+    let _ = Kernel.wait_one(jobs[0].process, 0xFFFFFFFFu32)
+    let code = 1u32
+    let _ = Look.exit_code(jobs[0].process, mut code)
+    close_file(jobs[0].process)
+    close_file(jobs[0].stop)
+    let (all, whole) = all_said(heard)
+    if lost { whole = false }
+    let (text, cut) = fitted(all)
+    let known = code == 0u32 || (code >= 3u32 && code <= 5u32) || code == 130u32
+    if text == "" {
+        text = "The job ended with code $code, but its messages could not be read. Check the result before you rely on it."
+    } else if !known && !std.text.contains("\n$text", "\nerror: ") {
+        text = "The job ended early (code $code) and did not finish. An unfinished leftover may lie beside your file.\n$text"
+    } else if known && !whole {
+        text = "${missing_note(code)}\n$text"
+    }
+    let show = code != 0u32 || testing || !whole || worth_a_box(text) || std.text.contains(all, "(warning: ")
+    if cut && show {
+        let file = message_file(1u64)
+        if saved(file, "$all\n") {
+            // a path too long for a line of a box in the short form that Explorer and Win+R understand
+            let b: [u8] = file
+            let (_folder, last) = split_path(file)
+            let shown: str = if b.len() <= 200 { file.clone() } else { "%TEMP%\\KitsuneZip\\$last" }
+            text = "$text\n\nAll of it is in this file:\n$shown"
+        } else {
+            text = "$text\n\nSome of it was left out here, and the whole text could not be saved (is the drive with your temporary files full?)."
+        }
+    }
+    // on top of other windows: nothing else tells that something needs reading
+    if show { let _ = say_box(0u64, text, 0x40000u32) }
+    if code > 255u32 { 1u8 } else { code.to_u8() }
+}
+
+/// Ends what is running: the workers clean up after themselves, the update check is just ended.
+fn stop_jobs(jobs: Vec<Job>) needs { Kernel } {
+    for i in 0..jobs.len() {
+        if jobs[i].stop != 0 { let _ = Kernel.set_event(jobs[i].stop) } else { let _ = Kernel.terminate(jobs[i].process, 130u32) }
+    }
+}
+
+/// "into C:\\...\\name" of an unpack job, as a short note for the status line.
+fn unpacked_note(text: str) -> str {
+    for line in std.text.split(text, "\n") {
+        if !std.text.starts_with(line, "into ") { continue }
+        let b: [u8] = line
+        let at = b.len()
+        while at > 5 && b[at - 1] != '\\' { at -= 1 }
+        return "Unpacked into the folder \"${std.text.from_utf8_lossy(b[at..b.len()])}\" beside the zip."
+    }
+    "Unpacked."
+}
+
+/// Reports the jobs that have ended. Returns the note for the status line ("" when nothing was
+/// unpacked). `closing`: the window is going away, a job that stopped cleanly says nothing.
+fn check_jobs(owner: u64, mut jobs: Vec<Job>, closing: bool, o: Opts) -> str needs { std.sys.Fs, Look, Kernel } {
+    let note: str = ""
+    let i: u64 = 0
+    while i < jobs.len() {
+        let code = 0u32
+        let _ = Look.exit_code(jobs[i].process, mut code)
+        let kind = jobs[i].kind
+        if code == 259u32 {
+            if kind == 3 && std.perf.now_ns() > jobs[i].until {
+                let _ = Kernel.terminate(jobs[i].process, 124u32)
+            }
+            i += 1
+            continue
+        }
+        let log = jobs[i].log.clone()
+        close_file(jobs[i].process)
+        if jobs[i].stop != 0 { close_file(jobs[i].stop) }
+        let last = jobs.len() - 1
+        if i != last {
+            jobs[i].process = jobs[last].process
+            jobs[i].kind = jobs[last].kind
+            jobs[i].stop = jobs[last].stop
+            jobs[i].until = jobs[last].until
+            jobs[i].log = jobs[last].log.clone()
+        }
+        jobs.truncate(last)
+        let (text, whole) = job_text(log)
+        if !whole && kind != 3 && code <= 5u32 {
+            // first: a box shows only so many lines
+            text = "${missing_note(code)}\n$text"
+        }
+        try { std.sys.Fs.remove(log)? } catch { std.sys.IoError { .. } => {} }
+        if kind == 3 {
+            if closing { continue }
+            if code == 7u32 { offer_page(owner, text, o) }
+            else if code == 0u32 { let _ = say_box(owner, text, 0x40u32) }
+            else if code == 124u32 { let _ = say_box(owner, "Could not check: no answer within 10 seconds.", 0x30u32) }
+            continue
+        }
+        // stopped and cleaned up: the user asked for that, say it only if something is left over
+        if code == 130u32 {
+            note = "Stopped. Nothing was left behind."
+            if !std.text.contains(text, "left in:") { continue }
+        }
+        if (kind == 0 && code == 0u32) || (kind == 0 && code == 5u32) { note = unpacked_note(text) }
+        else if kind == 0 && code != 130u32 { note = "The last unpacking did not succeed." }
+        if code == 0u32 && kind != 1 && whole && !std.text.contains(text, GUESSED) { continue }
+        let icon: u32 = if code == 0u32 { 0x40u32 } else if code == 5u32 { 0x30u32 } else { 0x10u32 }
+        let _ = say_box(owner, if text == "" { "The job ended with code $code." } else { text }, icon)
+    }
+    note
+}
+
+/// Puts the rows of the current folder into the list.
+fn refresh(handle: u64, entries: Vec<Entry>, offsets: Vec<i64>, screen: Screen) needs { Gui, Look, Kernel } {
+    let rows = make_rows(entries, offsets, screen.prefix, screen.filter, screen.column, screen.down)
+    let count = rows.len()
+    let list: u64 = 0
+    let path: u64 = 0
+    let status: u64 = 0
+    if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+        list = s.list
+        path = s.path
+        status = s.status
+        s.rows = move rows
+        let _ = std.hot.try_box_put<Shared>(handle, move s)
+    }
+    // no item is selected, then the new count, then redraw
+    let _ = Gui.send(list, 0x1009u32, 0xFFFFFFFFFFFFFFFFu64, 0u64)
+    let _ = Gui.send(list, 0x102Fu32, count, 0u64)
+    let none: [i32; 4] = [0i32, 0i32, 10000i32, 10000i32]
+    let _ = Gui.invalidate(list, none, 1i32)
+    let (_parent, base) = split_path(screen.archive)
+    let where_ = wide("$base \\ ${printable(screen.prefix)}")
+    let _ = Look.set_text(path, where_.view_of())
+    write_status(status, count, screen)
+}
+
+fn write_status(status: u64, count: u64, screen: Screen) needs { Look, Kernel } {
+    let what: str = if screen.filter == "" { "$count item(s)" } else { "$count match(es)" }
+    let line = wide("$what  ${screen.letters}${screen.note}")
+    let _ = Look.set_text(status, line.view_of())
+}
+
+/// The status line alone, leaving the list and its selection as they are.
+fn show_status(handle: u64, screen: Screen) needs { Look, Kernel } {
+    let status: u64 = 0
+    let count: u64 = 0
+    if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+        status = s.status
+        count = s.rows.len()
+        let _ = std.hot.try_box_put<Shared>(handle, move s)
+    }
+    write_status(status, count, screen)
+}
+
+fn keep<T>(_v: T) {}
+
+fn add_column(list: u64, number: u64, title: str, width: u64, right: bool) needs { Look, Kernel } {
+    let t = wide(title)
+    defer keep(t)
+    let column: Vec<u8> = []
+    w32(mut column, 0x0Fu64)
+    w32(mut column, if right { 1u64 } else { 0u64 })
+    w32(mut column, width)
+    w32(mut column, 0u64)
+    w64(mut column, Look.address(t.view_of(), t.view_of(), 0u64))
+    w32(mut column, 0u64)
+    w32(mut column, number)
+    for _ in 0..6u64 { w32(mut column, 0u64) }
+    let _ = Look.send_column(list, 0x1061u32, number, column.view_of())
+}
+
+/// The row numbers that are selected in the list.
+fn picked(list: u64) -> Vec<u64> needs { Gui } {
+    let out: Vec<u64> = []
+    let at: u64 = 0xFFFFFFFFFFFFFFFF
+    loop {
+        let next = Gui.send(list, 0x100Cu32, at, 2u64) & 0xFFFFFFFF
+        if next == 0xFFFFFFFF { return out }
+        out.push(next)
+        at = next
+    }
+}
+
+pub fn look_inside(archive_arg: str, o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, Kernel, Gui, Look, Web } {
+    let archive = absolute(archive_arg)
+    // the window needs no console; a console made only for us goes away
+    if own_window() { let _ = Look.free_console() }
+    try {
+        // no program or library is looked for in the folder of the zip from here on
+        leave_current_folder()
+        let (entries, comment, mark) = open_listing(archive)?
+        let offsets: Vec<i64> = []
+        for i in 0..entries.len() {
+            let off: i64 = std.sys.Clock.zone_offset(std.time.Timestamp { ns: entries[i].mtime }) catch { _ => 0i64 }
+            offsets.push(off * 1_000_000_000)
+        }
+        let unsafe_names: u64 = 0
+        let refused: u64 = 0
+        let hidden: u64 = 0
+        for i in 0..entries.len() {
+            if refused_kind(entries[i].why) { refused += 1 } else if entries[i].why != "" { unsafe_names += 1 }
+            if hidden_direction(entries[i].name) || padded(entries[i].name) { hidden += 1 }
+        }
+        let guessed: u64 = 0
+        for i in 0..entries.len() { if entries[i].guessed { guessed += 1 } }
+        let letters: str = if guessed > 0 { "$guessed name(s) with guessed letters.  " } else { "" }
+        let note: str = ""
+        if std.text.starts_with(comment, "INCOMPLETE") { note = "WARNING: this archive says it is INCOMPLETE. " }
+        if unsafe_names > 0 { note = "$note$unsafe_names unsafe name(s), 'Unpack all' will refuse. " }
+        if refused > 0 { note = "$note$refused encrypted or unknown file(s), 'Unpack all' will refuse. " }
+        if hidden > 0 { note = "${note}WARNING: $hidden name(s) hide their real ending." }
+
+        let _ = Gui.dpi_aware(0xFFFFFFFFFFFFFFFCu64)
+        let dpi = Gui.system_dpi().to_u64()
+        let scale: u64 = if o.scale != 0 { o.scale } else { std.num.max(dpi * 100 / 96, 100u64) }
+        let init: [u32; 2] = [8u32, 1u32]
+        let _ = Look.controls(init)
+        let class = wide("STATIC")
+        let (_parent, base) = split_path(archive)
+        let title = wide("$base - Kitsune Zip")
+        let w = (760 * scale / 100).to_i32()
+        let h = (520 * scale / 100).to_i32()
+        let x = std.num.max((Gui.metric(0i32) - w) / 2i32, 0i32)
+        let y = std.num.max((Gui.metric(1i32) - h) / 2i32, 0i32)
+        let main = Gui.create_window(0u32, class.view_of(), title.view_of(), 0x02CF0000u32, x, y, w, h, 0u64, 0u64, Gui.module(0u64), 0u64)
+        if main == 0 { fail Bad { why: "the window could not be opened" } }
+        let icon = Look.icon(Gui.module(0u64), 1u64)
+        let _ = Gui.send(main, 0x0080u32, 0u64, icon)
+        let _ = Gui.send(main, 0x0080u32, 1u64, icon)
+        let face = wide("Segoe UI")
+        let font = Look.font(0i32 - (12 * scale / 100).to_i32() - 1i32, 0i32, 0i32, 0i32, 400i32, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 5u32, 0u32, face.view_of())
+        // tab stops, in tab order: filter, list, buttons
+        let edit = control(main, "EDIT", "", 0x00010080u32, 110u64, font)
+        let cue = wide("Type to filter")
+        let _ = Look.send_text(edit, 0x1501u32, 1u64, cue.view_of())
+        // report view, virtual, selection stays visible
+        let list = control(main, "SysListView32", "", 0x00011009u32, 111u64, font)
+        let _ = Gui.send(list, 0x1036u32, 0u64, 0x00010020u64)
+        let up = control(main, "BUTTON", "Up", 0x00010000u32, ACT_UP, font)
+        let path = control(main, "STATIC", "", 0x0000008Cu32, 112u64, font)
+        let all = control(main, "BUTTON", "Unpack all", 0x00010000u32, ACT_ALL, font)
+        let selected = control(main, "BUTTON", "Unpack selected", 0x00010000u32, ACT_SELECTED, font)
+        let check = control(main, "BUTTON", "Test", 0x00010000u32, ACT_TEST, font)
+        let about = control(main, "BUTTON", "About", 0x00010000u32, ACT_ABOUT, font)
+        let update = control(main, "BUTTON", "Update", 0x00010000u32, ACT_UPDATE, font)
+        let stop = control(main, "BUTTON", "Stop", 0x00010000u32, ACT_STOP, font)
+        let _ = Gui.show(stop, 0i32)
+        let status = control(main, "STATIC", "", 0x0000008Cu32, 113u64, font)
+        add_column(list, 0u64, "Name", 440 * scale / 100, false)
+        add_column(list, 1u64, "Size (bytes)", 120 * scale / 100, true)
+        add_column(list, 2u64, "Changed", 140 * scale / 100, false)
+
+        let shared = Shared { rows: [], main: main, list: list, up: up, path: path, edit: edit, all: all, selected: selected, check: check, about: about, update: update, status: status, stop: stop, scale: scale, action: 0u64, arg: 0u64 }
+        let handle: u64 = match std.hot.try_box_new(move shared) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        let _ = Look.set_data(main, -21i32, handle)
+        let _ = Look.set_proc(main, -4i32, look_proc)
+        arrange(main, list, up, path, edit, all, selected, check, about, update, status, stop, scale)
+        let screen = Screen { archive: archive.clone(), prefix: "", filter: "", column: 0u64, down: false, note: note, letters: letters }
+        refresh(handle, entries, offsets, screen)
+        let jobs: Vec<Job> = []
+        let counter: u64 = 0
+        let _ = Gui.send(main, 0x0128u32, 0x00030002u64, 0u64)
+        let _ = Look.set_focus(list)
+        show_window(main)
+
+        let message: [u8; 48] = [0u8; 48]
+        while Look.get_message(mut message, 0u64, 0u32, 0u32) > 0i32 {
+            // letters typed while the list has the focus go to the filter
+            if number(message, 8, 4) == 0x102 && number(message, 0, 8) == list && number(message, 16, 8) > 32 {
+                let _ = Look.set_focus(edit)
+                let _ = Gui.send(edit, 0x0102u32, number(message, 16, 8), 1u64)
+                // the change it caused is acted on below, not at the next message
+                message[8] = 0u8
+                message[9] = 0u8
+            }
+            // Backspace and other control characters would make the list beep
+            if number(message, 8, 4) == 0x102 && number(message, 0, 8) == list && number(message, 16, 8) < 32 { message[8] = 0u8; message[9] = 0u8 }
+            // so would Enter or Esc arriving as a letter in the one-line filter box
+            if number(message, 8, 4) == 0x102 && number(message, 0, 8) == edit {
+                let letter = number(message, 16, 8)
+                if letter == 13 || letter == 10 || letter == 27 { message[8] = 0u8; message[9] = 0u8 }
+            }
+            // Enter or Space held down must not press again and again
+            if number(message, 8, 4) == 0x100 && (number(message, 16, 8) == 13 || number(message, 16, 8) == 32) && (number(message, 24, 8) & 0x40000000) != 0 && number(message, 0, 8) != edit { message[8] = 0u8; message[9] = 0u8 }
+            // the timer that runs only while a second copy works
+            if number(message, 8, 4) == 0x113 {
+                let done = check_jobs(main, mut jobs, false, o)
+                if jobs.len() == 0 {
+                    let _ = Look.kill_timer(main, 1u64)
+                    if Look.focus() == stop { let _ = Look.set_focus(list) }
+                    let _ = Gui.show(stop, 0i32)
+                    if done != "" { screen.note = done }
+                    // the text again, without the "working" of a moment ago
+                    show_status(handle, screen)
+                }
+                continue
+            }
+            // (a forwarded letter was emptied above: nothing left to dispatch)
+            if number(message, 8, 4) != 0 && Look.dialog_message(main, mut message) == 0i32 {
+                let _ = Gui.translate(message)
+                let _ = Gui.dispatch(message)
+            }
+            let action: u64 = 0
+            let arg: u64 = 0
+            if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+                action = s.action
+                arg = s.arg
+                s.action = 0u64
+                let _ = std.hot.try_box_put<Shared>(handle, move s)
+            }
+            if action == 0 { continue }
+            let focus = Look.focus()
+            // Enter: the focused button, or the item under the cursor
+            if action == 1 {
+                if focus == list {
+                    action = ACT_OPEN
+                    arg = Gui.send(list, 0x100Cu32, 0xFFFFFFFFFFFFFFFFu64, 1u64) & 0xFFFFFFFF
+                } else if focus == up { action = ACT_UP }
+                else if focus == all { action = ACT_ALL }
+                else if focus == selected { action = ACT_SELECTED }
+                else if focus == check { action = ACT_TEST }
+                else if focus == about { action = ACT_ABOUT }
+                else if focus == update { action = ACT_UPDATE }
+                else if focus == stop { action = ACT_STOP }
+                else { let _ = Look.set_focus(list) }
+            }
+            if action == 2 {
+                // Esc does not throw away a running job; closing the window does stop it
+                if screen.filter == "" && jobs.len() > 0 { continue }
+                if screen.filter == "" { break }
+                let empty = wide("")
+                let _ = Look.set_text(edit, empty.view_of())
+                action = ACT_FILTER
+                let _ = Look.set_focus(list)
+            }
+            let busy = jobs.len() > 0
+            if action == ACT_STOP {
+                stop_jobs(jobs)
+                continue
+            }
+            if busy && (action == ACT_ALL || action == ACT_TEST || action == ACT_SELECTED || action == ACT_UPDATE) { continue }
+            if action == ACT_FILTER {
+                let text: [u16; 200] = [0u16; 200]
+                let n = std.num.max(Look.get_text(edit, mut text, 200i32), 0i32).to_u64()
+                screen.filter = from_wide(text[0..n])
+                refresh(handle, entries, offsets, screen)
+            } else if action == ACT_SORT {
+                screen.down = if arg == screen.column { !screen.down } else { false }
+                screen.column = arg
+                refresh(handle, entries, offsets, screen)
+            } else if action == ACT_UP {
+                if screen.prefix != "" {
+                    let b: [u8] = screen.prefix
+                    let end = b.len() - 1
+                    while end > 0 && b[end - 1] != '/' { end -= 1 }
+                    screen.prefix = std.text.from_utf8_lossy(b[0..end])
+                    refresh(handle, entries, offsets, screen)
+                }
+            } else if action == ACT_OPEN {
+                let entry: u64 = 0xFFFFFFFFFFFFFFFF
+                let plen: u64 = 0
+                if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+                    if arg < s.rows.len() {
+                        entry = s.rows[arg].entry
+                        plen = s.rows[arg].plen
+                    }
+                    let _ = std.hot.try_box_put<Shared>(handle, move s)
+                }
+                if entry < entries.len() {
+                    if plen > 0 {
+                        let b: [u8] = entries[entry].name
+                        screen.prefix = std.text.from_utf8_lossy(b[0..plen])
+                        screen.filter = ""
+                        let empty = wide("")
+                        let _ = Look.set_text(edit, empty.view_of())
+                        refresh(handle, entries, offsets, screen)
+                    } else if entries[entry].why != "" {
+                        let _ = say_box(main, "This entry cannot be unpacked: ${entries[entry].why}", 0x30u32)
+                    } else if !busy {
+                        start_job(main, "--expect $mark peek -- \"$archive\" $entry", 2u64, mut jobs, mut counter)
+                    }
+                }
+            } else if action == ACT_ALL {
+                start_job(main, "--expect $mark unpack-here -- \"$archive\"", 0u64, mut jobs, mut counter)
+            } else if action == ACT_TEST {
+                start_job(main, "--expect $mark test -- \"$archive\"", 1u64, mut jobs, mut counter)
+            } else if action == ACT_SELECTED {
+                let rows = picked(list)
+                let numbers: Vec<u64> = []
+                let folders: Vec<(u64, u64)> = []
+                let bad: u64 = 0
+                let named: str = ""
+                if std.hot.try_box_take<Shared>(handle) is .Some(s) {
+                    for r in rows {
+                        if r >= s.rows.len() { continue }
+                        if s.rows[r].plen > 0 { folders.push((s.rows[r].entry, s.rows[r].plen)) }
+                        else if entries[s.rows[r].entry].why == "" { numbers.push(s.rows[r].entry) }
+                        else {
+                            bad += 1
+                            let e = s.rows[r].entry
+                            if bad <= 8 { named = "$named\n  ${shortened_to(printable(squeezed(entries[e].name)), 100u64)}  (${entries[e].why})" }
+                        }
+                    }
+                    let _ = std.hot.try_box_put<Shared>(handle, move s)
+                }
+                if bad > 0 {
+                    // as with a folder that holds such a file: all or nothing, never a part that looks whole
+                    if bad > 8 { named = "$named\n  and ${bad - 8} more" }
+                    screen.note = "Nothing was unpacked: $bad of the selected items cannot be unpacked."
+                    show_status(handle, screen)
+                    let _ = say_box(main, "Nothing was unpacked. $bad of the selected items cannot be unpacked:$named\n\nTake them out of the selection and try again.", 0x40u32)
+                } else if numbers.len() + folders.len() == 0 {
+                    let _ = say_box(main, "Select one or more items first.", 0x40u32)
+                } else {
+                    let spec = selection_spec(mut numbers, folders)
+                    let s: [u8] = spec
+                    if s.len() > 30000 {
+                        let _ = say_box(main, "Too many separate items at once. Select fewer, or whole folders.", 0x40u32)
+                    } else {
+                        start_job(main, "--expect $mark unpack-some -- \"$archive\" $spec", 0u64, mut jobs, mut counter)
+                    }
+                }
+            } else if action == ACT_ABOUT {
+                show_about(main)
+            } else if action == ACT_UPDATE {
+                start_job(main, "update", 3u64, mut jobs, mut counter)
+            }
+            if !busy && jobs.len() > 0 {
+                let _ = Gui.show(stop, 5i32)
+                let working = wide("Working... the Stop button ends it.")
+                let _ = Look.set_text(status, working.view_of())
+            }
+        }
+        // closed while a job runs: stop it, stay hidden until it has cleaned up
+        let _ = Gui.show(main, 0i32)
+        stop_jobs(jobs)
+        while jobs.len() > 0 {
+            Look.sleep(50u32)
+            let _ = check_jobs(0u64, mut jobs, true, o)
+        }
+        let _ = Look.set_data(main, -21i32, 0u64)
+        let _ = Gui.destroy(main)
+        let _ = std.hot.try_box_drop<Shared>(handle)
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = say_box(0u64, "Cannot open this archive: ${io_text(kind, path)}", 0x10u32)
+            1u8
+        },
+        Bad { why } => {
+            let _ = say_box(0u64, "Cannot open this archive: ${printable(why)}", 0x10u32)
+            1u8
+        },
+    }
+}

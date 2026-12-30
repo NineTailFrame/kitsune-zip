@@ -1,0 +1,6 @@
+/// The release program has no test switches. The test build puts another file here.
+namespace packer
+
+pub fn test_hooks(move o: Opts) -> Opts needs { std.sys.Env } {
+    o
+}
